@@ -35,6 +35,12 @@ enum Cmd {
         /// Built UI directory.
         #[arg(long)]
         ui: Option<PathBuf>,
+        /// Model for writing from scratch. AI needs ANTHROPIC_API_KEY.
+        #[arg(long, env = "STEAMTAKT_AI_MODEL", default_value = "claude-opus-5-5")]
+        ai_model: String,
+        /// Model for variations and other edits of existing notes.
+        #[arg(long, env = "STEAMTAKT_AI_FAST_MODEL", default_value = "claude-haiku-5-5")]
+        ai_fast_model: String,
     },
     /// List MIDI ports.
     Ports,
@@ -91,12 +97,15 @@ fn main() -> Result<()> {
         token: std::env::var("STEAMTAKT_TOKEN").ok(),
         allow_host: vec![],
         ui: None,
+        ai_model: std::env::var("STEAMTAKT_AI_MODEL").unwrap_or_else(|_| "claude-opus-5-5".into()),
+        ai_fast_model: std::env::var("STEAMTAKT_AI_FAST_MODEL").unwrap_or_else(|_| "claude-haiku-5-5".into()),
     }) {
-        Cmd::Serve { project, bind, token, allow_host, ui } => {
+        Cmd::Serve { project, bind, token, allow_host, ui, ai_model, ai_fast_model } => {
             let ui_dir = ui.unwrap_or_else(default_ui_dir);
             let rt = tokio::runtime::Runtime::new()?;
+            let ai = steamtaktd::ai::Config { model: ai_model, fast_model: ai_fast_model };
             rt.block_on(server::serve(
-                server::Config { project_dir: project, bind, token, allow_hosts: allow_host, ui_dir },
+                server::Config { project_dir: project, bind, token, allow_hosts: allow_host, ui_dir, ai },
                 backend,
             ))
         }

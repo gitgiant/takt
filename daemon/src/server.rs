@@ -2,6 +2,7 @@
 //! send commands, the daemon applies and persists them and broadcasts the
 //! new state to every client.
 
+use crate::ai::{self, AiRequest, Provider};
 use crate::engine::{Command, Engine};
 use crate::input::Input;
 use crate::midi::MidiBackend;
@@ -37,17 +38,24 @@ pub struct Config {
     /// Extra host names accepted in the Host header (e.g. a Tailscale name).
     pub allow_hosts: Vec<String>,
     pub ui_dir: PathBuf,
+    pub ai: ai::Config,
 }
 
 pub struct App {
-    engine: Mutex<Engine>,
-    player: Player,
+    pub(crate) engine: Mutex<Engine>,
+    pub(crate) player: Player,
     input: Arc<Input>,
     backend: Arc<dyn MidiBackend>,
     tx: broadcast::Sender<Arc<str>>,
-    dir: PathBuf,
+    pub(crate) dir: PathBuf,
     token: Option<String>,
     allow_hosts: Vec<String>,
+    /// None when no API key is configured: the app works, AI panels hide.
+    pub(crate) ai: Option<Arc<dyn Provider>>,
+    pub(crate) ai_cfg: ai::Config,
+    pub(crate) sessions: Mutex<HashMap<String, crate::server_ai::Session>>,
+    /// (clip, notes) played in place of the clip while auditioning a candidate.
+    pub(crate) audition: Mutex<Option<(String, Vec<Note>)>>,
 }
 
 #[derive(Deserialize)]
@@ -66,6 +74,15 @@ enum ClientMsg {
     ImportMid { req_id: Option<u64>, clip: String, data: String },
     /// Export tracks (default: what playback plays) to a `.mid` file.
     ExportMid { req_id: Option<u64>, tracks: Option<Vec<String>>, bars: Option<u32> },
+    /// Ask the model for candidates (runs in the background; see `ai` broadcasts).
+    AiRequest { req_id: Option<u64>, request: AiRequest },
+    /// Keep a candidate, optionally only bars `[from, to]` (1-based), as one undo step.
+    AiKeep { req_id: Option<u64>, clip: String, candidate: u32, bars: Option<[u32; 2]> },
+    /// Drop the candidates; `reset` also starts a new conversation.
+    AiDiscard { clip: String, #[serde(default)] reset: bool },
+    AiCancel { clip: String },
+    /// Loop a candidate in place of the clip; null candidate stops.
+    AiAudition { clip: String, candidate: Option<u32> },
 }
 
 const MAX_CLIP_TICKS: u32 = PPQ * 4 * 256;
@@ -96,18 +113,31 @@ impl App {
         .to_string()
     }
 
-    fn broadcast(&self, msg: String) {
+    /// What the player should play: the project, with an auditioned candidate swapped in.
+    pub(crate) fn snapshot(&self, p: &crate::model::Project) -> Snapshot {
+        let mut snap = Snapshot::from_project(p);
+        if let Some((clip, notes)) = self.audition.lock().unwrap().as_ref() {
+            for t in &mut snap.tracks {
+                if &t.clip.clip == clip {
+                    t.clip.notes = notes.clone();
+                }
+            }
+        }
+        snap
+    }
+
+    pub(crate) fn broadcast(&self, msg: String) {
         let _ = self.tx.send(msg.into());
     }
 
     /// Apply a command and push the result to the player, the input and every client.
-    fn apply(&self, cmd: Command) -> Result<(crate::engine::Outcome, u64), String> {
+    pub(crate) fn apply(&self, cmd: Command) -> Result<(crate::engine::Outcome, u64), String> {
         let (res, rev, input) = {
             let mut e = self.engine.lock().unwrap();
             let before = e.project.meta.input.clone();
             let r = e.apply(cmd);
             if r.is_ok() {
-                self.player.update(Snapshot::from_project(&e.project));
+                self.player.update(self.snapshot(&e.project));
                 self.input.refresh(&e.project);
             }
             let input = &e.project.meta.input;
@@ -193,6 +223,27 @@ impl App {
                 .to_string(),
                 Err(err) => json!({"type":"ack","reqId":req_id,"ok":false,"error":err}).to_string(),
             }),
+            ClientMsg::AiRequest { req_id, request } => Some(match self.start_ai(request) {
+                Ok(clip) => json!({"type":"ack","reqId":req_id,"ok":true,"clip":clip}).to_string(),
+                Err(err) => json!({"type":"ack","reqId":req_id,"ok":false,"error":err}).to_string(),
+            }),
+            ClientMsg::AiKeep { req_id, clip, candidate, bars } => {
+                let bars = bars.map(|[a, b]| (a.min(b), a.max(b)));
+                Some(Self::ack(req_id, self.keep_ai(&clip, candidate, bars)))
+            }
+            ClientMsg::AiDiscard { clip, reset } => {
+                self.discard_ai(&clip, reset);
+                None
+            }
+            ClientMsg::AiCancel { clip } => {
+                self.cancel_ai(&clip);
+                None
+            }
+            ClientMsg::AiAudition { clip, candidate } => {
+                self.set_audition(&clip, candidate);
+                self.broadcast(self.ai_msg());
+                None
+            }
             ClientMsg::ExportMid { req_id, tracks, bars } => {
                 let r = {
                     let e = self.engine.lock().unwrap();
@@ -297,7 +348,7 @@ async fn client(mut socket: WebSocket, app: Arc<App>, peer: SocketAddr) {
     tracing::info!("client connected: {peer}");
     let mut rx = app.tx.subscribe();
     let hello = json!({"type":"hello","ppq":crate::model::PPQ,"version":env!("CARGO_PKG_VERSION")}).to_string();
-    for m in [hello, app.state_msg(), app.transport_msg()] {
+    for m in [hello, app.state_msg(), app.transport_msg(), app.ai_msg()] {
         if socket.send(Message::Text(m.into())).await.is_err() {
             return;
         }
@@ -355,6 +406,11 @@ pub async fn serve(cfg: Config, backend: Arc<dyn MidiBackend>) -> anyhow::Result
     input.refresh(&project);
     input.open(backend.as_ref(), &project.meta.input);
     let (tx, _) = broadcast::channel(256);
+    let provider: Option<Arc<dyn Provider>> = crate::claude::Claude::from_env().map(|c| Arc::new(c) as Arc<dyn Provider>);
+    match &provider {
+        Some(_) => tracing::info!("AI on: {} (writing), {} (variations)", cfg.ai.model, cfg.ai.fast_model),
+        None => tracing::info!("AI off: set ANTHROPIC_API_KEY to enable it"),
+    }
     let app = Arc::new(App {
         engine: Mutex::new(Engine::with_profiles(project, profiles)),
         player,
@@ -364,6 +420,10 @@ pub async fn serve(cfg: Config, backend: Arc<dyn MidiBackend>) -> anyhow::Result
         dir: cfg.project_dir.clone(),
         token: cfg.token,
         allow_hosts: cfg.allow_hosts,
+        ai: provider,
+        ai_cfg: cfg.ai,
+        sessions: Mutex::default(),
+        audition: Mutex::new(None),
     });
 
     // Auto-save shortly after edits.
@@ -450,6 +510,10 @@ mod tests {
             dir: PathBuf::new(),
             token: token.map(String::from),
             allow_hosts: vec!["old.tail1234.ts.net".into()],
+            ai: None,
+            ai_cfg: ai::Config::default(),
+            sessions: Mutex::default(),
+            audition: Mutex::new(None),
         }
     }
 
@@ -498,6 +562,99 @@ mod tests {
         assert!(matches!(m, ClientMsg::Focus { track: Some(_) }));
         let m: ClientMsg = serde_json::from_str(r#"{"type":"exportMid","reqId":1}"#).unwrap();
         assert!(matches!(m, ClientMsg::ExportMid { tracks: None, bars: None, .. }));
+    }
+
+    /// Answers with one canned message per call; an empty queue fails the call.
+    struct MockAi {
+        replies: Mutex<Vec<Value>>,
+        bodies: Mutex<Vec<Value>>,
+    }
+    impl Provider for MockAi {
+        fn send(&self, body: Value, progress: ai::Progress) -> ai::BoxFut<Result<Value, String>> {
+            self.bodies.lock().unwrap().push(body);
+            let r = self.replies.lock().unwrap().pop().ok_or_else(|| "network down".to_string());
+            progress(1000);
+            Box::pin(async move { r })
+        }
+    }
+
+    fn reply(notes: &str) -> Value {
+        let text = format!(r#"{{"candidates":[{{"name":"Lift","comment":"up a step","notes":[{notes}]}},{{"name":"Empty","comment":"","notes":[]}}]}}"#);
+        json!({"model": "claude-haiku-5-5", "stop_reason": "end_turn", "usage": {"output_tokens": 5},
+               "content": [{"type": "thinking", "thinking": "", "signature": "s"}, {"type": "text", "text": text}]})
+    }
+
+    async fn settle(a: &Arc<App>) {
+        for _ in 0..100 {
+            if !a.ai_msg().contains(r#""status":"running""#) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("AI request never finished");
+    }
+
+    #[tokio::test]
+    async fn ai_request_audition_keep_and_follow_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let mock = Arc::new(MockAi {
+            replies: Mutex::new(vec![
+                reply(r#"{"pitch":64,"start":0,"length":240,"velocity":80}"#),
+                reply(r#"{"pitch":62,"start":0,"length":240,"velocity":80}"#),
+            ]),
+            bodies: Mutex::new(vec![]),
+        });
+        let mut base = app(None);
+        base.dir = dir.path().to_path_buf();
+        base.ai = Some(mock.clone());
+        let a = Arc::new(base);
+        let note = Note { id: 0, pitch: 60, start: 0, length: 240, velocity: 100, muted: false };
+        a.apply(Command::AddNotes { clip: "clip-1".into(), notes: vec![note] }).unwrap();
+
+        let req: AiRequest = serde_json::from_value(json!({"clip": "clip-1", "action": "vary"})).unwrap();
+        assert_eq!(a.start_ai(req.clone()).unwrap(), "clip-1");
+        settle(&a).await;
+        let msg: Value = serde_json::from_str(&a.ai_msg()).unwrap();
+        let session = &msg["sessions"]["clip-1"];
+        assert_eq!(session["status"], "idle", "{msg}");
+        assert_eq!(session["candidates"].as_array().unwrap().len(), 2);
+        assert_eq!(session["candidates"][0]["notes"][0]["pitch"], 62);
+        assert_eq!(mock.bodies.lock().unwrap()[0]["model"], "claude-haiku-5-5");
+
+        a.set_audition("clip-1", Some(1));
+        assert_eq!(a.audition.lock().unwrap().as_ref().unwrap().1[0].pitch, 62);
+
+        // A follow-up continues the conversation: user, assistant, user.
+        let follow = AiRequest { follow_up: true, prompt: "higher".into(), ..req };
+        a.start_ai(follow).unwrap();
+        settle(&a).await;
+        let sent = mock.bodies.lock().unwrap()[1].clone();
+        assert_eq!(sent["messages"].as_array().unwrap().len(), 3);
+        assert_eq!(sent["messages"][1]["content"][0]["signature"], "s", "thinking blocks are replayed unchanged");
+        assert!(a.audition.lock().unwrap().is_none(), "new candidates stop the audition");
+
+        a.keep_ai("clip-1", 1, None).unwrap();
+        let pitches = |a: &App| a.engine.lock().unwrap().project.clips["clip-1"].notes.iter().map(|n| n.pitch).collect::<Vec<_>>();
+        assert_eq!(pitches(&a), vec![64]);
+        a.apply(Command::Undo).unwrap();
+        assert_eq!(pitches(&a), vec![60], "keeping is one undo step");
+
+        let hist: Value = serde_json::from_slice(&std::fs::read(dir.path().join("history/clip-1.json")).unwrap()).unwrap();
+        assert_eq!(hist["messages"].as_array().unwrap().len(), 4);
+        assert!(hist["log"].as_array().unwrap().iter().any(|e| e["event"] == "kept"));
+
+        // A failed call leaves no dangling user turn.
+        let req: AiRequest = serde_json::from_value(json!({"clip": "clip-1", "action": "vary", "followUp": true})).unwrap();
+        a.start_ai(req).unwrap();
+        settle(&a).await;
+        let msg: Value = serde_json::from_str(&a.ai_msg()).unwrap();
+        assert_eq!(msg["sessions"]["clip-1"]["error"], "network down");
+        assert_eq!(a.sessions.lock().unwrap()["clip-1"].turns(), 2);
+
+        // Without a key the request is refused up front.
+        let off = Arc::new(app(None));
+        let req: AiRequest = serde_json::from_value(json!({"clip": "clip-1", "action": "vary"})).unwrap();
+        assert!(off.start_ai(req).unwrap_err().contains("ANTHROPIC_API_KEY"));
     }
 
     #[tokio::test]
