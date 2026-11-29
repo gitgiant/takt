@@ -2,7 +2,7 @@
 
 MIDI composition and sequencing for external synths: a Rust daemon (`taktd`) that owns MIDI, clock and project state, and an FL Studio-style piano roll in the browser. See [prd.md](prd.md).
 
-Status: **M0 spike, M1 piano roll, M2 tracks, M3 AI clips** (the v0.1 cut line). Timeline, song AI and patches are later milestones.
+Status: **M0 spike, M1 piano roll, M2 tracks, M3 AI clips** (the v0.1 cut line), **M4 timeline**. Song AI and patches are later milestones.
 
 ## Run (Windows)
 
@@ -23,6 +23,16 @@ Each track has a device profile, an output port and channel, swing, and one loop
 - **Input (SMK-37):** pick it under **In**. It plays through to the selected track's port and channel. Play-through is skipped when the track outputs to the input device itself. **Rec** (R) records while playing, overdubbing into the loop, and the take becomes one undo step when you stop or disarm.
 - **Swing:** 50 is straight, 66 is a triplet feel, 75 is the maximum. It is applied at playback and on export; stored notes stay on the grid.
 - **.mid:** **Import .mid** replaces the clip's notes (all tracks and channels merged, rescaled to 960 PPQ) as one undo step. **Export clip** writes the current track. **Export all** writes every track that would play, each looped to the longest clip.
+
+## Song (playlist)
+
+**Pattern** mode loops each track's current clip; **Song** mode (M) plays the playlist. The playlist (F5) sits above the piano roll; drag the bar between them to resize.
+
+- **Clips:** a track can have many clips. **Clip** picks the track's current clip (what pattern mode loops, the piano roll edits and new placements use); **New**, **Clone** and **Del** manage them. Picking a clip is not an undo step.
+- **Placing:** click an empty lane to place the track's current clip; click a placed clip to edit it in the piano roll. Drag to move (across lanes too), Shift-drag to copy, drag the right edge to loop it longer, right-click to delete, Ctrl-drag to select, Ctrl+B to duplicate the selection after itself, Delete to remove it. **Snap** sets the playlist grid; Alt bypasses it.
+- **Ruler:** click to set where Space starts the song (the orange triangle); drag to set a loop region (right-click or **Clear loop** loops the whole song again). **+ Marker** adds a section marker at the start position; click a marker to start there, drag to move it, double-click to rename, right-click to delete.
+- Every arrangement edit is an undo step. **Export all** in Song mode writes the arrangement to its end.
+- Recording follows the track's current clip, so record in Pattern mode.
 
 ## AI clips
 
@@ -67,6 +77,9 @@ Port names match by case-insensitive substring, e.g. `--port fm-1`.
 | L | Scale lock: new and moved notes snap into the clip's key and scale |
 | G | Ghost notes from other tracks, looped at their own lengths |
 | A | AI panel (when an API key is set) |
+| M | Pattern / Song mode |
+| F5 | Show / hide the playlist |
+| Ctrl+B | Duplicate the playlist selection (when the playlist has focus) |
 | Wheel / Shift+wheel / Ctrl+wheel / Alt+wheel | Scroll pitch / scroll time / zoom time / row height |
 | Velocity lane | Drag across bars to set velocity |
 
@@ -88,7 +101,7 @@ daemon/src/
   profile.rs  device profiles, octave fold and voice-limit fitting
   engine.rs   commands, validation, undo/redo (a batch is one undo step)
   store.rs    project folder, atomic writes
-  player.rs   clock thread: looping clips, polymeter, swing, MIDI clock, play-through, jitter stats
+  player.rs   clock thread: pattern and song playback, loop region, polymeter, swing, MIDI clock, play-through, jitter stats
   input.rs    input keyboard: play-through routing and loop recording
   smf.rs      .mid import and export
   midi.rs     midir (WinMM / ALSA) behind a trait, plus a mock with injectable inputs
@@ -102,5 +115,7 @@ ui/src/
   protocol.ts types and client
   pianoroll.ts canvas editor
   ai.ts       AI panel: requests, candidates, keep (helpers unit-tested)
+  playlist.ts song playlist canvas
+  arrange.ts  playlist logic: move, resize, duplicate, clip ids (unit-tested)
   music.ts    snap, scales, note edits (unit-tested)
 ```

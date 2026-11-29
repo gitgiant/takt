@@ -56,7 +56,8 @@ pub struct Track {
     pub port: String,
     /// MIDI channel 1-16.
     pub channel: u8,
-    /// The clip this track loops in pattern mode (timeline arrives in M4).
+    /// The track's current clip: what pattern mode loops, the piano roll
+    /// edits and new playlist placements use.
     pub clip: String,
     #[serde(default)]
     pub mute: bool,
@@ -70,6 +71,31 @@ pub struct Track {
 fn straight() -> u8 {
     50
 }
+
+/// A clip placed on a track's playlist lane. The clip loops to fill `length`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Placement {
+    #[serde(default)]
+    pub id: u64,
+    pub track: String,
+    pub clip: String,
+    pub start: u32,
+    pub length: u32,
+}
+
+/// A named position on the timeline (song sections).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Marker {
+    #[serde(default)]
+    pub id: u64,
+    pub tick: u32,
+    pub name: String,
+}
+
+/// Longest song: 1024 bars.
+pub const MAX_SONG_TICKS: u32 = PPQ * 4 * 1024;
 
 pub const SWING_MIN: u8 = 50;
 pub const SWING_MAX: u8 = 75;
@@ -92,6 +118,30 @@ pub struct ProjectMeta {
     #[serde(default)]
     pub input: String,
     pub next_note_id: u64,
+    /// The song: clips placed on track lanes.
+    #[serde(default)]
+    pub placements: Vec<Placement>,
+    #[serde(default)]
+    pub markers: Vec<Marker>,
+    /// Song-mode loop `[start, end)` in ticks; none loops the whole song.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loop_region: Option<[u32; 2]>,
+    /// Ids for placements and markers.
+    #[serde(default = "one")]
+    pub next_item_id: u64,
+}
+
+fn one() -> u64 {
+    1
+}
+
+impl ProjectMeta {
+    /// End of the last placement, rounded up to a bar (at least one bar).
+    pub fn song_end(&self) -> u32 {
+        let bar = PPQ * 4;
+        let end = self.placements.iter().map(|p| p.start + p.length).max().unwrap_or(0);
+        end.div_ceil(bar).max(1) * bar
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -138,6 +188,16 @@ impl Project {
                 clock_out: vec![],
                 input: String::new(),
                 next_note_id: 1,
+                placements: vec![Placement {
+                    id: 1,
+                    track: "track-1".into(),
+                    clip: "clip-1".into(),
+                    start: 0,
+                    length: PPQ * 16,
+                }],
+                markers: vec![],
+                loop_region: None,
+                next_item_id: 2,
             },
             clips,
         }

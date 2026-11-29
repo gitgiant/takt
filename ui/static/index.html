@@ -13,6 +13,7 @@
       <div class="group">
         <button id="play" title="Play / stop (Space)">&#9654;</button>
         <button id="stop" title="Stop">&#9632;</button>
+        <button id="mode" title="Play patterns (each track loops its current clip) or the song (M)">Pattern</button>
         <label>BPM <input id="bpm" type="number" min="20" max="400" step="0.1" /></label>
       </div>
 
@@ -43,6 +44,7 @@
       </div>
 
       <div class="group">
+        <button id="pl-toggle" title="Playlist (F5)">Playlist</button>
         <button id="ai-toggle" title="AI panel (A)" hidden>AI</button>
       </div>
     </header>
@@ -53,6 +55,12 @@
         <button id="addtrack" title="Add a track">+ Track</button>
         <button id="mutetrack" title="Mute this track">M</button>
         <button id="solotrack" title="Solo this track">S</button>
+      </div>
+      <div class="group">
+        <label title="The track's current clip: pattern mode loops it, the piano roll edits it, clicks in the playlist place it">Clip <select id="clip"></select></label>
+        <button id="newclip" title="New empty clip on this track">New</button>
+        <button id="cloneclip" title="Copy the current clip">Clone</button>
+        <button id="delclip" title="Delete a clip no track is using">Del</button>
       </div>
       <div class="group">
         <label title="Device profile: note range and voice count">Device <select id="device"></select></label>
@@ -77,6 +85,18 @@
     </header>
 
     <main>
+      <section id="playlist-pane">
+        <div class="pane-bar">
+          <label>Snap <select id="pl-snap"></select></label>
+          <button id="pl-marker" title="Add a marker at the play-from position (the orange triangle)">+ Marker</button>
+          <button id="pl-loop" title="Loop the whole song again (or right-click the ruler)">Clear loop</button>
+          <label title="Scroll with the playhead"><input id="pl-follow" type="checkbox" checked /> Follow</label>
+          <span class="dim">Click a lane: place clip &middot; Shift-drag: copy &middot; edge: loop longer &middot; right-click: delete &middot; ruler: drag a loop, click to set start &middot; Ctrl+B: duplicate</span>
+        </div>
+        <canvas id="playlist"></canvas>
+      </section>
+      <div id="split" title="Drag to resize"></div>
+      <section id="editor">
       <canvas id="roll"></canvas>
       <aside id="ai" hidden>
         <div class="ai-head"><b>AI</b><span id="ai-model" class="dim"></span></div>
@@ -114,6 +134,7 @@
           <button id="ai-reset" title="Drop the candidates and forget this clip's conversation">New conversation</button>
         </div>
       </aside>
+      </section>
     </main>
     <script type="module" src="app.js"></script>
   </body>

@@ -5,6 +5,11 @@
 //! are tracked per sounding note rather than recomputed from the clip, so
 //! editing a clip mid-play never leaves a hanging note. The thread also
 //! forwards play-through messages from the input keyboard.
+//!
+//! Song mode plays the playlist instead: each placement loops its clip over
+//! its length, and the song loops over the loop region (or the whole song).
+//! The scheduler's tick keeps counting up; [`SongMap`] folds it into a song
+//! position.
 
 use crate::midi::{MidiBackend, MidiOut};
 use crate::model::{Clip, Note, PPQ, Project, SWING_MIN};
@@ -26,21 +31,120 @@ pub struct PlayTrack {
     pub clip: Clip,
 }
 
+/// A clip placed in the song, in song ticks.
+#[derive(Debug, Clone)]
+pub struct SongItem {
+    pub start: u64,
+    pub length: u64,
+    pub clip: Clip,
+}
+
+#[derive(Debug, Clone)]
+pub struct SongTrack {
+    pub port: String,
+    pub channel: u8,
+    pub swing: u8,
+    pub items: Vec<SongItem>,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Snapshot {
     pub bpm: f64,
+    /// Pattern mode: each track loops its current clip.
     pub tracks: Vec<PlayTrack>,
+    /// Song mode: the playlist.
+    pub song: Vec<SongTrack>,
+    pub song_end: u64,
+    pub loop_region: Option<(u64, u64)>,
     pub clock_out: Vec<String>,
+}
+
+/// Folds the scheduler's ever-increasing tick into a song position: playback
+/// runs from the start tick to `end`, then repeats `[start, end)`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SongMap {
+    pub start: u64,
+    pub end: u64,
+}
+
+impl SongMap {
+    /// The loop for playback from `from`: the loop region if `from` is before
+    /// its end, else the whole song. Returns the map and the (possibly reset) start tick.
+    pub fn new(snap: &Snapshot, from: u64) -> (Self, u64) {
+        if let Some((a, b)) = snap.loop_region {
+            if from < b && a < b {
+                return (SongMap { start: a, end: b }, from);
+            }
+        }
+        let end = snap.song_end.max(1);
+        (SongMap { start: 0, end }, if from < end { from } else { 0 })
+    }
+    pub fn pos(&self, g: u64) -> u64 {
+        if g < self.end { g } else { self.start + (g - self.end) % (self.end - self.start) }
+    }
+    /// Split `[a, b)` into pieces that each map linearly: `(ga, gb, delta)`
+    /// with song position = global - delta.
+    fn segments(&self, a: u64, b: u64) -> Vec<(u64, u64, u64)> {
+        let mut out = vec![];
+        let mut g = a;
+        while g < b {
+            let (seg_end, delta) = if g < self.end {
+                (self.end, 0)
+            } else {
+                let span = self.end - self.start;
+                let k = (g - self.end) / span;
+                let seg_start = self.end + k * span;
+                (seg_start + span, seg_start - self.start)
+            };
+            let e = seg_end.min(b);
+            out.push((g, e, delta));
+            g = e;
+        }
+        out
+    }
+}
+
+/// A note-on in song mode, in scheduler ticks.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SongEvent {
+    pub tick: u64,
+    pub off: u64,
+    pub track: usize,
+    pub pitch: u8,
+    pub velocity: u8,
+}
+
+/// Song-mode note-ons with scheduler tick in `[a, b)`. A note is cut at the
+/// end of its placement and at the loop point.
+pub fn song_events(snap: &Snapshot, map: &SongMap, a: u64, b: u64) -> Vec<SongEvent> {
+    let mut out = vec![];
+    for (ga, gb, d) in map.segments(a, b) {
+        let (pa, pb) = (ga - d, gb - d);
+        let wrap = map.end + d;
+        for (ti, t) in snap.song.iter().enumerate() {
+            for it in &t.items {
+                let (s, e) = (it.start, it.start + it.length);
+                let (la, lb) = (pa.max(s), pb.min(e));
+                if la >= lb {
+                    continue;
+                }
+                for (local, n) in note_ons_in(&it.clip, t.swing, la - s, lb - s) {
+                    let tick = s + local + d;
+                    let off = (tick + swung_length(n, t.swing)).min(e + d).min(wrap).max(tick + 1);
+                    out.push(SongEvent { tick, off, track: ti, pitch: n.pitch, velocity: n.velocity });
+                }
+            }
+        }
+    }
+    out.sort_by_key(|e| (e.tick, e.track, e.pitch));
+    out
 }
 
 impl Snapshot {
     pub fn from_project(p: &Project) -> Self {
         let any_solo = p.meta.tracks.iter().any(|t| t.solo);
-        let tracks = p
-            .meta
-            .tracks
-            .iter()
-            .filter(|t| !t.port.is_empty() && !t.mute && (!any_solo || t.solo))
+        let audible = || p.meta.tracks.iter().filter(move |t| !t.port.is_empty() && !t.mute && (!any_solo || t.solo));
+        let tracks = audible()
             .filter_map(|t| {
                 Some(PlayTrack {
                     port: t.port.clone(),
@@ -50,7 +154,31 @@ impl Snapshot {
                 })
             })
             .collect();
-        Snapshot { bpm: p.meta.bpm, tracks, clock_out: p.meta.clock_out.clone() }
+        let song = audible()
+            .map(|t| SongTrack {
+                port: t.port.clone(),
+                channel: t.channel,
+                swing: t.swing,
+                items: p
+                    .meta
+                    .placements
+                    .iter()
+                    .filter(|x| x.track == t.id)
+                    .filter_map(|x| {
+                        Some(SongItem { start: x.start as u64, length: x.length as u64, clip: p.clips.get(&x.clip)?.clone() })
+                    })
+                    .collect(),
+            })
+            .filter(|t| !t.items.is_empty())
+            .collect();
+        Snapshot {
+            bpm: p.meta.bpm,
+            tracks,
+            song,
+            song_end: p.meta.song_end() as u64,
+            loop_region: p.meta.loop_region.map(|[a, b]| (a as u64, b as u64)),
+            clock_out: p.meta.clock_out.clone(),
+        }
     }
 }
 
@@ -179,6 +307,10 @@ impl Jitter {
 pub struct Status {
     pub playing: AtomicBool,
     pub tick: AtomicU64,
+    /// Playing the song (playlist) rather than patterns.
+    pub song: AtomicBool,
+    /// Song position of `tick` (song mode; equals `tick` in pattern mode).
+    pub pos: AtomicU64,
     /// Tempo anchor while playing, so other threads can timestamp input exactly.
     anchor: Mutex<Option<Anchor>>,
     jitter: Mutex<Jitter>,
@@ -199,7 +331,7 @@ impl Status {
 }
 
 enum Cmd {
-    Play { from: u64 },
+    Play { from: u64, song: bool },
     Stop,
     Update(Arc<Snapshot>),
     Thru { port: String, msg: Vec<u8> },
@@ -228,6 +360,8 @@ impl Player {
         let status = Arc::new(Status {
             playing: AtomicBool::new(false),
             tick: AtomicU64::new(0),
+            song: AtomicBool::new(false),
+            pos: AtomicU64::new(0),
             anchor: Mutex::new(None),
             jitter: Mutex::new(Jitter::default()),
             port_errors: Mutex::new(vec![]),
@@ -239,8 +373,20 @@ impl Player {
             .expect("spawn clock thread");
         Player { tx, status, handle: Some(handle) }
     }
+    /// Play patterns from `from`.
     pub fn play(&self, from: u64) {
-        let _ = self.tx.send(Cmd::Play { from });
+        let _ = self.tx.send(Cmd::Play { from, song: false });
+    }
+    /// Play the song from position `from`.
+    pub fn play_song(&self, from: u64) {
+        let _ = self.tx.send(Cmd::Play { from, song: true });
+    }
+    pub fn is_song(&self) -> bool {
+        self.status.song.load(Ordering::Relaxed)
+    }
+    /// Song position while playing the song; the tick otherwise.
+    pub fn pos(&self) -> u64 {
+        self.status.pos.load(Ordering::Relaxed)
     }
     pub fn stop(&self) {
         let _ = self.tx.send(Cmd::Stop);
@@ -337,6 +483,7 @@ fn run(backend: Arc<dyn MidiBackend>, mut snap: Arc<Snapshot>, rx: mpsc::Receive
     let mut anchor = Anchor { at: Instant::now(), tick: 0.0, bpm: snap.bpm.max(1.0) };
     let mut cursor: u64 = 0;
     let mut next_pulse: u64 = 0;
+    let mut song: Option<SongMap> = None;
     let mut sounding: Vec<Sounding> = vec![];
     // When the next scheduled event is due (only meaningful while playing).
     let mut next_at = Instant::now();
@@ -362,8 +509,17 @@ fn run(backend: Arc<dyn MidiBackend>, mut snap: Arc<Snapshot>, rx: mpsc::Receive
             Some(rx.recv().unwrap_or(Cmd::Shutdown))
         };
         match cmd {
-            Some(Cmd::Play { from }) => {
+            Some(Cmd::Play { from, song: as_song }) => {
                 all_off(&mut ports, &mut sounding);
+                let from = if as_song {
+                    let (map, from) = SongMap::new(&snap, from);
+                    song = Some(map);
+                    from
+                } else {
+                    song = None;
+                    from
+                };
+                status.song.store(as_song, Ordering::Relaxed);
                 anchor = Anchor { at: Instant::now(), tick: from as f64, bpm: snap.bpm.max(1.0) };
                 status.set_anchor(Some(anchor));
                 cursor = from;
@@ -383,6 +539,7 @@ fn run(backend: Arc<dyn MidiBackend>, mut snap: Arc<Snapshot>, rx: mpsc::Receive
                 status.playing.store(true, Ordering::Relaxed);
             }
             Some(Cmd::Stop) => {
+                song = None;
                 if playing {
                     all_off(&mut ports, &mut sounding);
                     for p in &snap.clock_out {
@@ -407,6 +564,20 @@ fn run(backend: Arc<dyn MidiBackend>, mut snap: Arc<Snapshot>, rx: mpsc::Receive
                     }
                     keep
                 });
+                // Keep the song looping where it is unless the loop it plays changed.
+                if let Some(map) = song {
+                    let now = anchor.tick_at(Instant::now()) as u64;
+                    let pos = map.pos(now);
+                    let (new_map, _) = SongMap::new(&s, pos);
+                    if new_map != map {
+                        // Re-anchor so the scheduler tick equals the song position.
+                        anchor = Anchor { at: Instant::now(), tick: pos as f64, bpm: anchor.bpm };
+                        status.set_anchor(Some(anchor));
+                        cursor = pos;
+                        next_pulse = pos.div_ceil(TICKS_PER_CLOCK) * TICKS_PER_CLOCK;
+                        song = Some(new_map);
+                    }
+                }
                 snap = s;
                 // New notes may be due sooner than what we were waiting for.
                 next_at = Instant::now();
@@ -449,7 +620,21 @@ fn run(backend: Arc<dyn MidiBackend>, mut snap: Arc<Snapshot>, rx: mpsc::Receive
                 true
             }
         });
-        for t in &snap.tracks {
+        if let Some(map) = &song {
+            for ev in song_events(&snap, map, cursor, end) {
+                let t = &snap.song[ev.track];
+                let ch = t.channel.clamp(1, 16) - 1;
+                if let Some(i) = sounding.iter().position(|s| s.port == t.port && s.channel == t.channel && s.pitch == ev.pitch) {
+                    sounding.remove(i);
+                    ports.send(&t.port, &[0x80 | ch, ev.pitch, 0]);
+                }
+                ports.send(&t.port, &[0x90 | ch, ev.pitch, ev.velocity.clamp(1, 127)]);
+                jit.record(Instant::now().saturating_duration_since(anchor.instant_of(ev.tick)));
+                sounding.push(Sounding { off: ev.off, port: t.port.clone(), channel: t.channel, pitch: ev.pitch });
+            }
+        }
+        let pattern_tracks: &[PlayTrack] = if song.is_some() { &[] } else { &snap.tracks };
+        for t in pattern_tracks {
             let ch = t.channel.clamp(1, 16) - 1;
             for (tick, n) in note_ons_in(&t.clip, t.swing, cursor, end) {
                 if let Some(i) = sounding
@@ -472,14 +657,22 @@ fn run(backend: Arc<dyn MidiBackend>, mut snap: Arc<Snapshot>, rx: mpsc::Receive
         drop(jit);
         cursor = end;
         status.tick.store(now_tick, Ordering::Relaxed);
+        status.pos.store(song.map_or(now_tick, |m| m.pos(now_tick)), Ordering::Relaxed);
 
         let mut next = if snap.clock_out.is_empty() { u64::MAX } else { next_pulse };
         for n in &sounding {
             next = next.min(n.off);
         }
-        for t in &snap.tracks {
+        for t in pattern_tracks {
             if let Some(x) = next_note_on(&t.clip, t.swing, cursor) {
                 next = next.min(x);
+            }
+        }
+        if let Some(map) = &song {
+            // Look a little past the 10 ms wake-up cap for the next note-on.
+            let window = (anchor.ticks_per_sec() * 0.015).ceil() as u64 + 1;
+            if let Some(ev) = song_events(&snap, map, cursor, cursor + window).first() {
+                next = next.min(ev.tick);
             }
         }
         // Wake at least every 10 ms to publish the playhead.
@@ -564,6 +757,7 @@ mod tests {
                 clip: clip(1920, &[0, 240, 480, 720, 960, 1200, 1440, 1680]),
             }],
             clock_out: vec!["synth".into()],
+            ..Default::default()
         };
         let player = Player::spawn(mock, snap);
         player.play(0);
@@ -584,6 +778,82 @@ mod tests {
         assert_eq!(ons, offs, "every note-on gets a note-off");
         assert!((60..=130).contains(&clocks), "clocks {clocks}");
         assert!(jitter.events > 0);
+    }
+
+    fn song(items: Vec<(u64, u64, Clip)>, end: u64, region: Option<(u64, u64)>) -> Snapshot {
+        Snapshot {
+            bpm: 120.0,
+            song: vec![SongTrack {
+                port: "a".into(),
+                channel: 1,
+                swing: 50,
+                items: items.into_iter().map(|(start, length, clip)| SongItem { start, length, clip }).collect(),
+            }],
+            song_end: end,
+            loop_region: region,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn song_map_folds_ticks_into_the_loop() {
+        let s = song(vec![], 4000, Some((1000, 2000)));
+        assert_eq!(SongMap::new(&s, 0), (SongMap { start: 1000, end: 2000 }, 0));
+        // Starting after the loop region plays the whole song instead.
+        assert_eq!(SongMap::new(&s, 2500), (SongMap { start: 0, end: 4000 }, 2500));
+        assert_eq!(SongMap::new(&s, 9000), (SongMap { start: 0, end: 4000 }, 0));
+        let m = SongMap { start: 1000, end: 2000 };
+        assert_eq!([m.pos(500), m.pos(1999), m.pos(2000), m.pos(2500), m.pos(3000)], [500, 1999, 1000, 1500, 1000]);
+        assert_eq!(m.segments(1500, 3500), vec![(1500, 2000, 0), (2000, 3000, 1000), (3000, 3500, 2000)]);
+    }
+
+    #[test]
+    fn song_events_loop_clips_inside_placements() {
+        // A 1000-tick clip with notes at 0 and 600 (600 long), placed for 1500 ticks at 2000.
+        let mut c = clip(1000, &[0, 600]);
+        c.notes[1].length = 600;
+        let s = song(vec![(2000, 1500, c)], 4000, None);
+        let (map, _) = SongMap::new(&s, 0);
+        let evs: Vec<(u64, u64)> = song_events(&s, &map, 0, 4000).iter().map(|e| (e.tick, e.off)).collect();
+        // Note-offs are cut at the clip-loop seam only by the next note, and at the placement end.
+        assert_eq!(evs, vec![(2000, 2100), (2600, 3200), (3000, 3100)]);
+        // Second pass of the song loop is shifted by the song length.
+        let evs: Vec<u64> = song_events(&s, &map, 4000, 8000).iter().map(|e| e.tick).collect();
+        assert_eq!(evs, vec![6000, 6600, 7000]);
+        // A loop region cuts notes at the loop end.
+        let s2 = Snapshot { loop_region: Some((2000, 2800)), ..s };
+        let (map, _) = SongMap::new(&s2, 2000);
+        let evs: Vec<(u64, u64)> = song_events(&s2, &map, 2000, 3600).iter().map(|e| (e.tick, e.off)).collect();
+        assert_eq!(evs, vec![(2000, 2100), (2600, 2800), (2800, 2900), (3400, 3600)]);
+    }
+
+    #[test]
+    fn plays_song_on_mock_port() {
+        let mock = Arc::new(Mock::new(vec!["Synth A".into()]));
+        let sent = mock.sent.clone();
+        // 600 bpm = 9600 ticks/s. One note per 480 ticks, placed for 1920 ticks; the song is 1 bar.
+        let s = Snapshot {
+            bpm: 600.0,
+            song: vec![SongTrack {
+                port: "synth".into(),
+                channel: 1,
+                swing: 50,
+                items: vec![SongItem { start: 0, length: 1920, clip: clip(480, &[0]) }],
+            }],
+            song_end: 3840,
+            ..Default::default()
+        };
+        let player = Player::spawn(mock, s);
+        player.play_song(0);
+        thread::sleep(Duration::from_millis(450));
+        assert!(player.is_song());
+        assert!(player.pos() < 3840);
+        player.stop();
+        thread::sleep(Duration::from_millis(50));
+        drop(player);
+        let ons = sent.lock().unwrap().iter().filter(|m| m.2[0] == 0x90).count();
+        // ~4300 ticks: 4 notes in the first bar, silence in the second, then 1+ again.
+        assert!((4..=8).contains(&ons), "ons {ons}");
     }
 
     #[test]

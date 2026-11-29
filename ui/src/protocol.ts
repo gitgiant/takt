@@ -22,6 +22,21 @@ export interface Clip {
   cc: { cc: number; tick: number; value: number }[];
 }
 
+/** A clip placed on a track's playlist lane; the clip loops to fill `length`. */
+export interface Placement {
+  id: number;
+  track: string;
+  clip: string;
+  start: number;
+  length: number;
+}
+
+export interface Marker {
+  id: number;
+  tick: number;
+  name: string;
+}
+
 export interface Track {
   id: string;
   name: string;
@@ -63,6 +78,11 @@ export interface Project {
   clockOut: string[];
   input: string;
   nextNoteId: number;
+  placements: Placement[];
+  markers: Marker[];
+  /** Song-mode loop [start, end); absent loops the whole song. */
+  loopRegion?: [number, number];
+  nextItemId: number;
   clips: Record<string, Clip>;
 }
 
@@ -80,6 +100,16 @@ export type Command =
   | { op: "setClockOut"; ports: string[] }
   | { op: "setInput"; port: string }
   | { op: "fitClip"; clip: string; device?: string }
+  | { op: "newClip"; clip: string; track: string; copyFrom?: string; lengthTicks?: number }
+  | { op: "deleteClip"; clip: string }
+  | { op: "selectClip"; track: string; clip: string }
+  | { op: "addPlacements"; placements: Placement[] }
+  | { op: "updatePlacements"; placements: Placement[] }
+  | { op: "deletePlacements"; ids: number[] }
+  | { op: "addMarker"; marker: Marker }
+  | { op: "updateMarker"; marker: Marker }
+  | { op: "deleteMarker"; id: number }
+  | { op: "setLoop"; region: [number, number] | null }
   | { op: "batch"; cmds: Command[] }
   | { op: "undo" }
   | { op: "redo" };
@@ -105,6 +135,10 @@ export interface TransportMsg {
   type: "transport";
   playing: boolean;
   tick: number;
+  /** Playing the song (playlist) rather than patterns. */
+  song: boolean;
+  /** Song position while playing the song; equals `tick` otherwise. */
+  pos: number;
   portErrors: string[];
   jitter: { events: number; meanUs: number; p99Us: number; maxUs: number };
   input: InputStatus;
@@ -290,8 +324,9 @@ export class Client {
   importMid(clip: string, data: string): Promise<Ack> {
     return this.request({ type: "importMid", clip, data });
   }
-  exportMid(tracks?: string[]): Promise<Ack> {
-    return this.request({ type: "exportMid", tracks });
+  /** With `song`, the playlist to its end instead of looped clips. */
+  exportMid(tracks?: string[], song = false): Promise<Ack> {
+    return this.request({ type: "exportMid", tracks, song });
   }
 
   aiRequest(request: AiRequest): Promise<Ack> {
@@ -313,8 +348,8 @@ export class Client {
     this.raw({ type: "aiAudition", clip, candidate });
   }
 
-  play(fromTick = 0) {
-    this.raw({ type: "play", fromTick });
+  play(fromTick = 0, song = false) {
+    this.raw({ type: "play", fromTick, song });
   }
   stop() {
     this.raw({ type: "stop" });

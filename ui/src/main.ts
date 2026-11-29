@@ -1,7 +1,9 @@
 import { AiPanel } from "./ai.ts";
+import { PL_SNAPS, clipPlayhead, nextClipId, sanitizeId } from "./arrange.ts";
 import { audition } from "./audition.ts";
 import { BAR, KEYS, SCALES, SNAPS, outOfRange, voiceOverflow } from "./music.ts";
 import { PianoRoll, type Tool } from "./pianoroll.ts";
+import { Playlist } from "./playlist.ts";
 import {
   Client,
   PPQ,
@@ -26,6 +28,11 @@ let gridTicks = SNAPS.find((s) => s.label === "1/16")!.ticks;
 let trackId = localStorage.getItem("takt.track") ?? "";
 let statusTimer = 0;
 let statusHold = 0; // timestamp until which a transient message stays
+let songMode = localStorage.getItem("takt.mode") === "song";
+let playFrom = Number(localStorage.getItem("takt.playFrom")) || 0;
+let plGrid = Number(localStorage.getItem("takt.pl-snap")) || BAR;
+/** Which editor gets Delete, Ctrl+A, Esc and friends. */
+let pane: "roll" | "playlist" = "roll";
 
 function track(): Track | null {
   const tracks = state?.project.tracks ?? [];
@@ -65,6 +72,7 @@ const client = new Client({
   state(s) {
     state = s;
     roll.stateChanged();
+    playlist.stateChanged();
     syncFocus();
     render();
     ai.render();
@@ -74,6 +82,8 @@ const client = new Client({
   },
   transport(t) {
     transport = t;
+    if (t.playing && t.song && $<HTMLInputElement>("pl-follow").checked) playlist.follow(t.pos);
+    playlist.invalidate();
     renderTransport();
   },
   ports(p) {
@@ -101,7 +111,14 @@ const roll: PianoRoll = new PianoRoll($<HTMLCanvasElement>("roll"), {
   rev: () => state?.rev ?? 0,
   grid: () => gridTicks,
   tool: () => tool,
-  playhead: () => (transport?.playing ? transport.tick : null),
+  playhead: () => {
+    if (!transport?.playing) return null;
+    if (!transport.song) return transport.tick;
+    // Song: where the current clip plays on this track, if it does right now.
+    const c = clip();
+    const t = track();
+    return c && t && state ? clipPlayhead(state.project, t.id, c.clip, transport.pos) : null;
+  },
   audition: (p, v) => {
     if ($<HTMLInputElement>("audition").checked) audition(p, v);
   },
@@ -153,6 +170,122 @@ const ai: AiPanel = new AiPanel({
 });
 // Selection changes alter what the panel works on.
 $("roll").addEventListener("pointerup", () => ai.render());
+$("roll").addEventListener("pointerdown", () => (pane = "roll"));
+
+function updateTrack(patch: Partial<Track>) {
+  const t = track();
+  if (t) send({ op: "updateTrack", track: { ...t, ...patch } });
+}
+
+function setPlayFrom(tick: number) {
+  playFrom = tick;
+  localStorage.setItem("takt.playFrom", String(tick));
+  playlist.invalidate();
+}
+
+const playlist: Playlist = new Playlist($<HTMLCanvasElement>("playlist"), {
+  project: () => state?.project ?? null,
+  send,
+  rev: () => state?.rev ?? 0,
+  track,
+  openClip: (tid, c) => {
+    const t = state?.project.tracks.find((x) => x.id === tid);
+    if (t && t.clip !== c) send({ op: "selectClip", track: tid, clip: c });
+    if (tid !== track()?.id) selectTrack(tid);
+  },
+  selectTrack,
+  updateTrack: (t) => send({ op: "updateTrack", track: t }),
+  grid: () => plGrid,
+  songPos: () => (transport?.playing && transport.song ? transport.pos : null),
+  playFrom: () => playFrom,
+  setPlayFrom,
+  status: setStatus,
+  activate: () => (pane = "playlist"),
+});
+
+// ---- playlist pane ----
+
+fillSelect($("pl-snap"), PL_SNAPS.map((x) => [String(x.ticks), x.label]), String(plGrid));
+$<HTMLSelectElement>("pl-snap").onchange = (e) => {
+  plGrid = Number((e.target as HTMLSelectElement).value);
+  localStorage.setItem("takt.pl-snap", String(plGrid));
+};
+$("pl-marker").onclick = () => void playlist.addMarker();
+$("pl-loop").onclick = () => send({ op: "setLoop", region: null });
+function togglePlaylist(open?: boolean) {
+  const el = $("playlist-pane");
+  el.hidden = open == null ? !el.hidden : !open;
+  localStorage.setItem("takt.pl-open", el.hidden ? "0" : "1");
+  $("pl-toggle").classList.toggle("on", !el.hidden);
+  if (el.hidden && pane === "playlist") pane = "roll";
+}
+$("pl-toggle").onclick = () => togglePlaylist();
+togglePlaylist(localStorage.getItem("takt.pl-open") !== "0");
+{
+  const saved = Number(localStorage.getItem("takt.pl-height"));
+  if (saved) $("playlist-pane").style.height = `${saved}px`;
+  let startY = 0;
+  let startH = 0;
+  const split = $("split");
+  split.addEventListener("pointerdown", (e) => {
+    split.setPointerCapture(e.pointerId);
+    startY = e.clientY;
+    startH = $("playlist-pane").getBoundingClientRect().height;
+  });
+  split.addEventListener("pointermove", (e) => {
+    if (!split.hasPointerCapture(e.pointerId)) return;
+    const h = Math.max(80, Math.min(window.innerHeight - 200, startH + e.clientY - startY));
+    $("playlist-pane").style.height = `${h}px`;
+  });
+  split.addEventListener("pointerup", () => {
+    localStorage.setItem("takt.pl-height", String(Math.round($("playlist-pane").getBoundingClientRect().height)));
+  });
+}
+
+// ---- clips ----
+
+$<HTMLSelectElement>("clip").onchange = (e) => {
+  const t = track();
+  if (t) send({ op: "selectClip", track: t.id, clip: (e.target as HTMLSelectElement).value });
+};
+async function newClip(copy: boolean) {
+  const t = track();
+  const c = clip();
+  if (!t || !state) return;
+  const suggested = nextClipId(Object.keys(state.project.clips), c?.clip ?? t.id);
+  const name = prompt(copy ? `Name for the copy of ${c?.clip}` : "Name for the new clip", suggested);
+  if (name == null) return;
+  const id = sanitizeId(name);
+  if (!id) return setStatus("clip names use a-z, 0-9, - and _", true);
+  const ack = await send({ op: "newClip", clip: id, track: t.id, ...(copy && c ? { copyFrom: c.clip } : {}) });
+  if (ack.ok) setStatus(`${copy ? "copied to" : "new clip"} ${id}`);
+}
+$("newclip").onclick = () => void newClip(false);
+$("cloneclip").onclick = () => void newClip(true);
+$("delclip").onclick = async () => {
+  if (!state) return;
+  const used = new Set(state.project.tracks.map((t) => t.clip));
+  const free = Object.keys(state.project.clips).filter((c) => !used.has(c));
+  if (!free.length) return setStatus("every clip is some track's current clip; pick another clip on that track first", true);
+  const name = prompt(`Delete which clip? Its placements go too (Undo restores them).\n${free.join(", ")}`, free[0]);
+  if (name == null) return;
+  const ack = await send({ op: "deleteClip", clip: name.trim() });
+  if (ack.ok) setStatus(`deleted ${name.trim()}`);
+};
+
+// ---- pattern / song ----
+
+function setMode(song: boolean) {
+  songMode = song;
+  localStorage.setItem("takt.mode", song ? "song" : "pattern");
+  const b = $("mode");
+  b.textContent = song ? "Song" : "Pattern";
+  b.classList.toggle("song", song);
+  // Switching while playing restarts in the new mode.
+  if (transport?.playing) client.play(song ? playFrom : 0, song);
+}
+setMode(songMode);
+$("mode").onclick = () => setMode(!songMode);
 
 // ---- toolbar setup ----
 
@@ -201,7 +334,7 @@ for (const b of document.querySelectorAll<HTMLButtonElement>("#tools button")) {
 }
 setTool("draw");
 
-const togglePlay = () => (transport?.playing ? client.stop() : client.play(0));
+const togglePlay = () => (transport?.playing ? client.stop() : client.play(songMode ? playFrom : 0, songMode));
 const toggleRecord = () => client.record(!transport?.input?.armed);
 
 $("play").onclick = togglePlay;
@@ -242,10 +375,6 @@ $<HTMLSelectElement>("scale").onchange = (e) => {
 };
 $<HTMLSelectElement>("track").onchange = (e) => selectTrack((e.target as HTMLSelectElement).value);
 
-function updateTrack(patch: Partial<Track>) {
-  const t = track();
-  if (t) send({ op: "updateTrack", track: { ...t, ...patch } });
-}
 $<HTMLSelectElement>("device").onchange = (e) => {
   const t = track();
   const id = (e.target as HTMLSelectElement).value;
@@ -348,8 +477,8 @@ $<HTMLInputElement>("midfile").onchange = async (e) => {
   const dropped = ack.dropped ? `; ${ack.dropped} notes past 256 bars dropped` : "";
   setStatus(`imported ${ack.ids?.length ?? 0} notes, ${bars} bars${bpm}${dropped}`);
 };
-async function exportMid(tracks?: string[]) {
-  const ack = await client.exportMid(tracks);
+async function exportMid(tracks?: string[], song = false) {
+  const ack = await client.exportMid(tracks, song);
   if (ack.ok && ack.data) {
     const t = track();
     download(tracks && t ? `${state?.project.name ?? "takt"}-${t.id}.mid` : (ack.name ?? "takt.mid"), ack.data);
@@ -359,7 +488,7 @@ $("export").onclick = () => {
   const t = track();
   if (t) void exportMid([t.id]);
 };
-$("exportall").onclick = () => void exportMid();
+$("exportall").onclick = () => void exportMid(undefined, songMode);
 
 // ---- rendering ----
 
@@ -391,6 +520,11 @@ function render() {
   if (document.activeElement !== sw) sw.value = String(t?.swing ?? 50);
   $<HTMLInputElement>("clock").checked = !!t?.port && p.clockOut.includes(t.port);
   $<HTMLInputElement>("clock").disabled = !t?.port;
+  fillSelect(
+    $("clip"),
+    Object.values(p.clips).map((x): [string, string] => [x.clip, `${x.clip} (${x.notes.length})`]),
+    t?.clip ?? "",
+  );
   $("mutetrack").classList.toggle("on", !!t?.mute);
   $("solotrack").classList.toggle("on", !!t?.solo);
   if (c) {
@@ -402,6 +536,7 @@ function render() {
     fillSelect($("scale"), Object.keys(SCALES).map((s) => [s, s]), c.scale);
   }
   roll.invalidate();
+  playlist.invalidate();
   renderTransport();
 }
 
@@ -469,15 +604,18 @@ window.addEventListener("keydown", (e) => {
   if (k === " ") togglePlay();
   else if (ctrl && k === "z" && !e.shiftKey) send({ op: "undo" });
   else if (ctrl && (k === "y" || (k === "z" && e.shiftKey))) send({ op: "redo" });
-  else if (ctrl && k === "a") roll.selectAll();
+  else if (ctrl && k === "a") (pane === "playlist" ? playlist.selectAll() : roll.selectAll());
+  else if (ctrl && k === "b" && pane === "playlist") void playlist.duplicateSelection();
   else if (ctrl && k === "s") client.save();
   else if (ctrl && k === "q") roll.quantizeSelection();
   else if (ctrl && k === "arrowup") roll.transposeSelection(e.shiftKey ? 12 : 1);
   else if (ctrl && k === "arrowdown") roll.transposeSelection(e.shiftKey ? -12 : -1);
-  else if (k === "arrowleft" && !ctrl) roll.nudgeSelection(-1);
-  else if (k === "arrowright" && !ctrl) roll.nudgeSelection(1);
-  else if (k === "delete" || k === "backspace") roll.deleteSelection();
-  else if (k === "escape") roll.clearSelection();
+  else if (k === "arrowleft" && !ctrl && pane === "roll") roll.nudgeSelection(-1);
+  else if (k === "arrowright" && !ctrl && pane === "roll") roll.nudgeSelection(1);
+  else if (k === "delete" || k === "backspace") (pane === "playlist" ? playlist.deleteSelection() : roll.deleteSelection());
+  else if (k === "escape") (pane === "playlist" ? playlist.clearSelection() : roll.clearSelection());
+  else if (k === "f5") togglePlaylist();
+  else if (!ctrl && k === "m") setMode(!songMode);
   else if (!ctrl && k === "p") setTool("draw");
   else if (!ctrl && k === "b") setTool("paint");
   else if (!ctrl && k === "e") setTool("select");

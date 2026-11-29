@@ -62,7 +62,8 @@ pub struct App {
 #[serde(tag = "type", rename_all = "camelCase", rename_all_fields = "camelCase")]
 enum ClientMsg {
     Cmd { req_id: Option<u64>, cmd: Command },
-    Play { from_tick: Option<u64> },
+    /// Play patterns, or the song (playlist) when `song` is set.
+    Play { from_tick: Option<u64>, #[serde(default)] song: bool },
     Stop,
     Save { req_id: Option<u64> },
     Ports,
@@ -73,7 +74,8 @@ enum ClientMsg {
     /// Replace a clip's notes with a `.mid` file (base64), as one undo step.
     ImportMid { req_id: Option<u64>, clip: String, data: String },
     /// Export tracks (default: what playback plays) to a `.mid` file.
-    ExportMid { req_id: Option<u64>, tracks: Option<Vec<String>>, bars: Option<u32> },
+    /// With `song`, the playlist to its end instead of looped clips.
+    ExportMid { req_id: Option<u64>, tracks: Option<Vec<String>>, bars: Option<u32>, #[serde(default)] song: bool },
     /// Ask the model for candidates (runs in the background; see `ai` broadcasts).
     AiRequest { req_id: Option<u64>, request: AiRequest },
     /// Keep a candidate, optionally only bars `[from, to]` (1-based), as one undo step.
@@ -106,6 +108,8 @@ impl App {
             "type": "transport",
             "playing": self.player.is_playing(),
             "tick": self.player.tick(),
+            "song": self.player.is_song(),
+            "pos": self.player.pos(),
             "portErrors": *self.player.status.port_errors.lock().unwrap(),
             "jitter": self.player.status.jitter(),
             "input": self.input.status(),
@@ -120,6 +124,11 @@ impl App {
             for t in &mut snap.tracks {
                 if &t.clip.clip == clip {
                     t.clip.notes = notes.clone();
+                }
+            }
+            for it in snap.song.iter_mut().flat_map(|t| t.items.iter_mut()) {
+                if &it.clip.clip == clip {
+                    it.clip.notes = notes.clone();
                 }
             }
         }
@@ -193,9 +202,13 @@ impl App {
     async fn handle(self: &Arc<Self>, msg: ClientMsg) -> Option<String> {
         match msg {
             ClientMsg::Cmd { req_id, cmd } => Some(Self::ack(req_id, self.apply(cmd))),
-            ClientMsg::Play { from_tick } => {
+            ClientMsg::Play { from_tick, song } => {
                 self.commit_take();
-                self.player.play(from_tick.unwrap_or(0));
+                if song {
+                    self.player.play_song(from_tick.unwrap_or(0));
+                } else {
+                    self.player.play(from_tick.unwrap_or(0));
+                }
                 None
             }
             ClientMsg::Stop => {
@@ -244,11 +257,11 @@ impl App {
                 self.broadcast(self.ai_msg());
                 None
             }
-            ClientMsg::ExportMid { req_id, tracks, bars } => {
+            ClientMsg::ExportMid { req_id, tracks, bars, song } => {
                 let r = {
                     let e = self.engine.lock().unwrap();
                     let len = bars.map(|b| b.clamp(1, 256) * PPQ * 4);
-                    smf::export(&e.project, tracks.as_deref(), len).map(|b| (e.project.meta.name.clone(), b))
+                    smf::export(&e.project, tracks.as_deref(), len, song).map(|b| (e.project.meta.name.clone(), b))
                 };
                 Some(match r {
                     Ok((name, bytes)) => json!({
@@ -557,11 +570,11 @@ mod tests {
         let m: ClientMsg = serde_json::from_str(r#"{"type":"cmd","reqId":4,"cmd":{"op":"undo"}}"#).unwrap();
         assert!(matches!(m, ClientMsg::Cmd { req_id: Some(4), cmd: Command::Undo }));
         let m: ClientMsg = serde_json::from_str(r#"{"type":"play","fromTick":960}"#).unwrap();
-        assert!(matches!(m, ClientMsg::Play { from_tick: Some(960) }));
+        assert!(matches!(m, ClientMsg::Play { from_tick: Some(960), song: false }));
         let m: ClientMsg = serde_json::from_str(r#"{"type":"focus","track":"track-2"}"#).unwrap();
         assert!(matches!(m, ClientMsg::Focus { track: Some(_) }));
         let m: ClientMsg = serde_json::from_str(r#"{"type":"exportMid","reqId":1}"#).unwrap();
-        assert!(matches!(m, ClientMsg::ExportMid { tracks: None, bars: None, .. }));
+        assert!(matches!(m, ClientMsg::ExportMid { tracks: None, bars: None, song: false, .. }));
     }
 
     /// Answers with one canned message per call; an empty queue fails the call.
@@ -667,7 +680,7 @@ mod tests {
             let c = p.clips.get_mut("clip-1").unwrap();
             c.length_ticks = PPQ * 4 * 2;
             c.notes = vec![Note { id: 1, pitch: 62, start: 4000, length: 240, velocity: 90, muted: false }];
-            smf::export(&p, None, None).unwrap()
+            smf::export(&p, None, None, false).unwrap()
         };
         let reply = a
             .handle(ClientMsg::ImportMid { req_id: Some(7), clip: "clip-1".into(), data: B64.encode(bytes) })

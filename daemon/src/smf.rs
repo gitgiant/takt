@@ -86,7 +86,10 @@ pub fn import(bytes: &[u8], max_len: u32) -> Result<Imported, String> {
 /// Export tracks as a format-1 file at [`PPQ`], each clip looped (with its
 /// track's swing) to `length` ticks, or to the longest exported clip.
 /// `tracks` = None exports what playback would play (mute and solo apply).
-pub fn export(p: &Project, tracks: Option<&[String]>, length: Option<u32>) -> Result<Vec<u8>, String> {
+/// Export tracks to a type-1 file. Pattern export loops each track's current
+/// clip to `length` (default: the longest clip); song export writes the
+/// playlist to its end.
+pub fn export(p: &Project, tracks: Option<&[String]>, length: Option<u32>, song: bool) -> Result<Vec<u8>, String> {
     let any_solo = p.meta.tracks.iter().any(|t| t.solo);
     let chosen: Vec<_> = match tracks {
         Some(ids) => p.meta.tracks.iter().filter(|t| ids.contains(&t.id)).collect(),
@@ -96,7 +99,7 @@ pub fn export(p: &Project, tracks: Option<&[String]>, length: Option<u32>) -> Re
         return Err("no tracks to export".into());
     }
     let longest = chosen.iter().filter_map(|t| p.clips.get(&t.clip)).map(|c| c.length_ticks).max().unwrap_or(BAR);
-    let total = length.unwrap_or(longest) as u64;
+    let total = if song { p.meta.song_end() } else { length.unwrap_or(longest) } as u64;
 
     let names: Vec<Vec<u8>> = std::iter::once(p.meta.name.clone().into_bytes())
         .chain(chosen.iter().map(|t| t.name.clone().into_bytes()))
@@ -109,16 +112,29 @@ pub fn export(p: &Project, tracks: Option<&[String]>, length: Option<u32>) -> Re
         meta(0, MetaMessage::EndOfTrack),
     ]);
     for (i, t) in chosen.iter().enumerate() {
-        let Some(clip) = p.clips.get(&t.clip) else { continue };
         let ch = u4::new(t.channel.clamp(1, 16) - 1);
-        let len = clip.length_ticks.max(1) as u64;
+        // Spans of a clip looped from `at` for `span` ticks.
+        let spans: Vec<(&crate::model::Clip, u64, u64)> = if song {
+            p.meta
+                .placements
+                .iter()
+                .filter(|x| x.track == t.id)
+                .filter_map(|x| Some((p.clips.get(&x.clip)?, x.start as u64, x.length as u64)))
+                .collect()
+        } else {
+            p.clips.get(&t.clip).map(|c| (c, 0, total)).into_iter().collect()
+        };
         // (on, off, pitch, velocity) over the whole export.
         let mut played: Vec<(u64, u64, u8, u8)> = vec![];
-        for k in 0..total.div_ceil(len) {
-            for n in clip.notes.iter().filter(|n| !n.muted && (n.start as u64) < len) {
-                let on = k * len + swung_start(n.start, t.swing, clip.length_ticks);
-                if on < total {
-                    played.push((on, (on + swung_length(n, t.swing)).min(total), n.pitch, n.velocity));
+        for (clip, at, span) in spans {
+            let len = clip.length_ticks.max(1) as u64;
+            let end = (at + span).min(total);
+            for k in 0..span.div_ceil(len) {
+                for n in clip.notes.iter().filter(|n| !n.muted && (n.start as u64) < len) {
+                    let on = at + k * len + swung_start(n.start, t.swing, clip.length_ticks);
+                    if on < end {
+                        played.push((on, (on + swung_length(n, t.swing)).min(end), n.pitch, n.velocity));
+                    }
                 }
             }
         }
@@ -185,7 +201,7 @@ mod tests {
         t2.channel = 2;
         p.meta.tracks.push(t2);
 
-        let bytes = export(&p, None, None).unwrap();
+        let bytes = export(&p, None, None, false).unwrap();
         let im = import(&bytes, BAR * 256).unwrap();
         assert_eq!(im.bpm.map(|b| b.round()), Some(92.0));
         assert_eq!(im.length_ticks, BAR * 2);
@@ -193,8 +209,25 @@ mod tests {
         assert_eq!(got, vec![(38, 0, 480), (60, 0, 240), (41, 960, 480), (38, 3840, 480), (41, 4800, 480)]);
 
         // One track only, cut to one bar.
-        let bytes = export(&p, Some(&["track-2".into()]), Some(BAR)).unwrap();
+        let bytes = export(&p, Some(&["track-2".into()]), Some(BAR), false).unwrap();
         assert_eq!(import(&bytes, BAR * 256).unwrap().notes.len(), 1);
+    }
+
+    #[test]
+    fn song_export_plays_placements() {
+        let mut p = Project::new("song");
+        let clip = p.clips.get_mut("clip-1").unwrap();
+        clip.length_ticks = BAR;
+        clip.notes = vec![n(38, 0, 480), n(41, 2880, 1920)];
+        // Bar 1, and bars 3-4 + a beat (looped); the long note is cut at each placement end.
+        p.meta.placements = vec![
+            crate::model::Placement { id: 1, track: "track-1".into(), clip: "clip-1".into(), start: 0, length: BAR },
+            crate::model::Placement { id: 2, track: "track-1".into(), clip: "clip-1".into(), start: BAR * 2, length: BAR + BAR / 4 },
+        ];
+        let im = import(&export(&p, None, None, true).unwrap(), BAR * 256).unwrap();
+        let got: Vec<(u8, u32, u32)> = im.notes.iter().map(|n| (n.pitch, n.start, n.length)).collect();
+        assert_eq!(got, vec![(38, 0, 480), (41, 2880, 960), (38, BAR * 2, 480), (41, BAR * 2 + 2880, 1920), (38, BAR * 3, 480)]);
+        assert_eq!(im.length_ticks, BAR * 4);
     }
 
     #[test]

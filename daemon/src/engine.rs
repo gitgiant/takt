@@ -30,6 +30,24 @@ pub enum Command {
     /// Fold pitches into the device's range and enforce its voice limit.
     /// `device` defaults to the clip's own device.
     FitClip { clip: String, device: Option<String> },
+    /// New clip, made the track's current clip. `copyFrom` duplicates a clip;
+    /// otherwise it is empty, `lengthTicks` long (default: the current clip's).
+    NewClip { clip: String, track: String, copy_from: Option<String>, length_ticks: Option<u32> },
+    /// Delete a clip that no track has as its current clip, with its placements.
+    DeleteClip { clip: String },
+    /// Make `clip` the track's current clip. Not an undo step.
+    SelectClip { track: String, clip: String },
+    /// Place clips on the playlist; ids are assigned and returned.
+    AddPlacements { placements: Vec<Placement> },
+    /// Replace placements by id.
+    UpdatePlacements { placements: Vec<Placement> },
+    DeletePlacements { ids: Vec<u64> },
+    /// Add a marker; its id is returned.
+    AddMarker { marker: Marker },
+    UpdateMarker { marker: Marker },
+    DeleteMarker { id: u64 },
+    /// Song-mode loop region; none loops the whole song. Not an undo step.
+    SetLoop { region: Option<[u32; 2]> },
     /// Several commands applied as a single undo step.
     Batch { cmds: Vec<Command> },
     Undo,
@@ -39,7 +57,8 @@ pub enum Command {
 #[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Outcome {
-    /// Ids assigned to notes created by `addNotes`, in order.
+    /// Ids assigned to notes created by `addNotes` (or placements and
+    /// markers by `addPlacements` and `addMarker`), in order.
     pub ids: Vec<u64>,
 }
 
@@ -91,6 +110,16 @@ impl Engine {
                 self.touch();
                 Ok(Outcome::default())
             }
+            // View state that is saved with the project but is not an edit.
+            cmd @ (Command::SelectClip { .. } | Command::SetLoop { .. }) => {
+                let mut out = Outcome::default();
+                let before = self.project.meta.clone();
+                apply_edit(&mut self.project, &self.profiles, cmd, &mut out)?;
+                if self.project.meta != before {
+                    self.touch();
+                }
+                Ok(out)
+            }
             cmd => {
                 // Work on a scratch copy so a failing command (or batch) changes nothing.
                 let before = self.project.clone();
@@ -133,8 +162,19 @@ impl Engine {
         }
         if let Some((before, after)) = &step.meta {
             let mut m = if forward { after.clone() } else { before.clone() };
-            // Never hand out a note id twice, even after undo.
-            m.next_note_id = m.next_note_id.max(self.project.meta.next_note_id);
+            let cur = &self.project.meta;
+            // Never hand out an id twice, even after undo.
+            m.next_note_id = m.next_note_id.max(cur.next_note_id);
+            m.next_item_id = m.next_item_id.max(cur.next_item_id);
+            // Clip selection and the loop region are not undone.
+            m.loop_region = cur.loop_region;
+            for t in &mut m.tracks {
+                if let Some(c) = cur.tracks.iter().find(|c| c.id == t.id) {
+                    if self.project.clips.contains_key(&c.clip) {
+                        t.clip = c.clip.clone();
+                    }
+                }
+            }
             self.project.meta = m;
         }
     }
@@ -262,6 +302,100 @@ fn apply_edit(p: &mut Project, profiles: &Profiles, cmd: Command, out: &mut Outc
             if p.meta.tracks.len() == before {
                 return Err(format!("no track '{id}'"));
             }
+            p.meta.placements.retain(|x| x.track != id);
+        }
+        Command::NewClip { clip, track, copy_from, length_ticks } => {
+            if !valid_id(&clip) {
+                return Err("clip ids must be lowercase a-z, 0-9, '-' or '_'".into());
+            }
+            if p.clips.contains_key(&clip) {
+                return Err(format!("clip '{clip}' exists"));
+            }
+            let t = p.meta.tracks.iter().find(|t| t.id == track).ok_or_else(|| format!("no track '{track}'"))?;
+            let new = match copy_from {
+                Some(src) => Clip { clip: clip.clone(), ..p.clips.get(&src).ok_or_else(|| format!("no clip '{src}'"))?.clone() },
+                None => {
+                    let len = length_ticks.or_else(|| p.clips.get(&t.clip).map(|c| c.length_ticks)).unwrap_or(PPQ * 16);
+                    if !(PPQ / 4..=PPQ * 4 * 256).contains(&len) {
+                        return Err(format!("clip length {len} out of range"));
+                    }
+                    Clip {
+                        clip: clip.clone(),
+                        device: t.device.clone(),
+                        length_ticks: len,
+                        key: p.meta.key.clone(),
+                        scale: p.meta.scale.clone(),
+                        bpm: p.meta.bpm,
+                        notes: vec![],
+                        cc: vec![],
+                    }
+                }
+            };
+            // Copied notes get fresh ids so ids stay unique across clips.
+            let mut new = new;
+            for n in &mut new.notes {
+                n.id = p.meta.next_note_id;
+                p.meta.next_note_id += 1;
+            }
+            p.clips.insert(clip.clone(), new);
+            p.meta.tracks.iter_mut().find(|t| t.id == track).unwrap().clip = clip;
+        }
+        Command::DeleteClip { clip } => {
+            if let Some(t) = p.meta.tracks.iter().find(|t| t.clip == clip) {
+                return Err(format!("'{clip}' is the current clip of {}; pick another clip there first", t.name));
+            }
+            p.clips.remove(&clip).ok_or_else(|| format!("no clip '{clip}'"))?;
+            p.meta.placements.retain(|x| x.clip != clip);
+        }
+        Command::SelectClip { track, clip } => {
+            if !p.clips.contains_key(&clip) {
+                return Err(format!("no clip '{clip}'"));
+            }
+            let t = p.meta.tracks.iter_mut().find(|t| t.id == track).ok_or_else(|| format!("no track '{track}'"))?;
+            t.clip = clip;
+        }
+        Command::AddPlacements { placements } => {
+            for mut x in placements {
+                check_placement(p, &x)?;
+                x.id = p.meta.next_item_id;
+                p.meta.next_item_id += 1;
+                out.ids.push(x.id);
+                p.meta.placements.push(x);
+            }
+            sort_placements(p);
+        }
+        Command::UpdatePlacements { placements } => {
+            for x in placements {
+                check_placement(p, &x)?;
+                if let Some(slot) = p.meta.placements.iter_mut().find(|y| y.id == x.id) {
+                    *slot = x;
+                }
+            }
+            sort_placements(p);
+        }
+        Command::DeletePlacements { ids } => p.meta.placements.retain(|x| !ids.contains(&x.id)),
+        Command::AddMarker { mut marker } => {
+            check_marker(&marker)?;
+            marker.id = p.meta.next_item_id;
+            p.meta.next_item_id += 1;
+            out.ids.push(marker.id);
+            p.meta.markers.push(marker);
+            p.meta.markers.sort_by_key(|m| (m.tick, m.id));
+        }
+        Command::UpdateMarker { marker } => {
+            check_marker(&marker)?;
+            let slot = p.meta.markers.iter_mut().find(|m| m.id == marker.id).ok_or("no such marker")?;
+            *slot = marker;
+            p.meta.markers.sort_by_key(|m| (m.tick, m.id));
+        }
+        Command::DeleteMarker { id } => p.meta.markers.retain(|m| m.id != id),
+        Command::SetLoop { region } => {
+            if let Some([a, b]) = region {
+                if a >= b || b > MAX_SONG_TICKS {
+                    return Err("loop region must have start < end within the song".into());
+                }
+            }
+            p.meta.loop_region = region;
         }
         Command::SetClockOut { ports } => p.meta.clock_out = ports,
         Command::SetInput { port } => p.meta.input = port,
@@ -287,6 +421,36 @@ fn apply_edit(p: &mut Project, profiles: &Profiles, cmd: Command, out: &mut Outc
             }
         }
         Command::Undo | Command::Redo => unreachable!(),
+    }
+    Ok(())
+}
+
+fn check_placement(p: &Project, x: &Placement) -> Result<(), String> {
+    if !p.meta.tracks.iter().any(|t| t.id == x.track) {
+        return Err(format!("no track '{}'", x.track));
+    }
+    if !p.clips.contains_key(&x.clip) {
+        return Err(format!("no clip '{}'", x.clip));
+    }
+    if x.length < PPQ / 4 {
+        return Err("placement shorter than a 16th".into());
+    }
+    if x.start as u64 + x.length as u64 > MAX_SONG_TICKS as u64 {
+        return Err("placement past the end of the song (1024 bars)".into());
+    }
+    Ok(())
+}
+
+fn sort_placements(p: &mut Project) {
+    p.meta.placements.sort_by_key(|x| (x.start, x.id));
+}
+
+fn check_marker(m: &Marker) -> Result<(), String> {
+    if m.tick >= MAX_SONG_TICKS {
+        return Err("marker past the end of the song".into());
+    }
+    if m.name.chars().count() > 64 {
+        return Err("marker names are at most 64 characters".into());
     }
     Ok(())
 }
@@ -427,5 +591,63 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(c, Command::SetClip { length_ticks: Some(7680), .. }));
+    }
+
+    fn place(start: u32) -> Placement {
+        Placement { id: 0, track: "track-1".into(), clip: "clip-1".into(), start, length: PPQ * 4 }
+    }
+
+    #[test]
+    fn arrangement_edits_undo_but_selection_and_loop_do_not() {
+        let mut e = Engine::new(Project::new("t"));
+        e.apply(Command::AddNotes { clip: "clip-1".into(), notes: vec![note(60, 0)] }).unwrap();
+        let out = e.apply(Command::AddPlacements { placements: vec![place(PPQ * 16), place(PPQ * 32)] }).unwrap();
+        assert_eq!(out.ids, vec![2, 3]);
+        assert_eq!(e.project.meta.placements.len(), 3);
+        let mut moved = e.project.meta.placements[1].clone();
+        moved.start = PPQ * 64;
+        e.apply(Command::UpdatePlacements { placements: vec![moved] }).unwrap();
+        assert_eq!(e.project.meta.placements.last().unwrap().start, PPQ * 64, "kept sorted by start");
+
+        // A copy of the clip with fresh note ids, selected on the track.
+        e.apply(Command::NewClip { clip: "clip-2".into(), track: "track-1".into(), copy_from: Some("clip-1".into()), length_ticks: None }).unwrap();
+        assert_eq!(e.project.meta.tracks[0].clip, "clip-2");
+        assert_ne!(e.project.clips["clip-2"].notes[0].id, e.project.clips["clip-1"].notes[0].id);
+
+        // Selecting and looping are saved but are not undo steps.
+        e.apply(Command::SelectClip { track: "track-1".into(), clip: "clip-1".into() }).unwrap();
+        e.apply(Command::SetLoop { region: Some([0, PPQ * 4]) }).unwrap();
+        assert!(e.apply(Command::SetLoop { region: Some([PPQ, PPQ]) }).is_err());
+        e.apply(Command::Undo).unwrap(); // undoes NewClip
+        assert!(!e.project.clips.contains_key("clip-2"));
+        assert_eq!(e.project.meta.tracks[0].clip, "clip-1");
+        assert_eq!(e.project.meta.loop_region, Some([0, PPQ * 4]), "undo keeps the loop region");
+        e.apply(Command::Undo).unwrap(); // undoes the move
+        assert_eq!(e.project.meta.placements.last().unwrap().start, PPQ * 32);
+        e.apply(Command::Redo).unwrap();
+        e.apply(Command::Redo).unwrap();
+        assert_eq!(e.project.meta.tracks[0].clip, "clip-1", "redo keeps the current selection");
+
+        // Clips in use as a current clip cannot be deleted; others take their placements along.
+        assert!(e.apply(Command::DeleteClip { clip: "clip-1".into() }).is_err());
+        e.apply(Command::AddPlacements { placements: vec![Placement { clip: "clip-2".into(), ..place(0) }] }).unwrap();
+        e.apply(Command::DeleteClip { clip: "clip-2".into() }).unwrap();
+        assert!(e.project.meta.placements.iter().all(|x| x.clip == "clip-1"));
+
+        // Bad placements are refused.
+        assert!(e.apply(Command::AddPlacements { placements: vec![Placement { track: "nope".into(), ..place(0) }] }).is_err());
+        assert!(e.apply(Command::AddPlacements { placements: vec![Placement { length: 10, ..place(0) }] }).is_err());
+
+        // Markers.
+        let id = e.apply(Command::AddMarker { marker: Marker { id: 0, tick: PPQ * 16, name: "Chorus".into() } }).unwrap().ids[0];
+        e.apply(Command::UpdateMarker { marker: Marker { id, tick: PPQ * 8, name: "Verse".into() } }).unwrap();
+        assert_eq!(e.project.meta.markers[0].name, "Verse");
+        e.apply(Command::DeleteMarker { id }).unwrap();
+        assert!(e.project.meta.markers.is_empty());
+
+        // Removing a track removes its placements.
+        e.apply(Command::RemoveTrack { id: "track-1".into() }).unwrap();
+        assert!(e.project.meta.placements.is_empty());
+        assert_eq!(e.project.meta.song_end(), PPQ * 4);
     }
 }

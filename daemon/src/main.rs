@@ -185,6 +185,7 @@ fn spike(backend: Arc<dyn MidiBackend>, seconds: f64, bpm: f64, ports: Vec<Strin
             .map(|p| PlayTrack { port: p.clone(), channel, swing: 50, clip: pulse_clip(PPQ, PPQ * 4, 60) })
             .collect(),
         clock_out: ports.clone(),
+        ..Default::default()
     };
     let player = Player::spawn(backend, snap);
     player.play(0);
@@ -218,7 +219,7 @@ fn loopback(backend: Arc<dyn MidiBackend>, port: &str, seconds: f64, bpm: f64) -
     let snap = Snapshot {
         bpm,
         tracks: vec![PlayTrack { port: port.into(), channel: 1, swing: 50, clip: pulse_clip(step, PPQ * 4, 60) }],
-        clock_out: vec![],
+        ..Default::default()
     };
     let player = Player::spawn(backend, snap);
     player.play(0);
