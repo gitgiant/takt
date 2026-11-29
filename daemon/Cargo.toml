@@ -1,8 +1,8 @@
 [package]
-name = "steamtaktd"
+name = "taktd"
 version = "0.1.0"
 edition = "2024"
-description = "Steamtakt daemon: MIDI, clock, project state"
+description = "Takt daemon: MIDI, clock, project state"
 license = "MIT"
 
 [features]

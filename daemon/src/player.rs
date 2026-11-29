@@ -234,7 +234,7 @@ impl Player {
         });
         let st = status.clone();
         let handle = thread::Builder::new()
-            .name("steamtakt-clock".into())
+            .name("takt-clock".into())
             .spawn(move || run(backend, Arc::new(snapshot), rx, st))
             .expect("spawn clock thread");
         Player { tx, status, handle: Some(handle) }

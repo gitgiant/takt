@@ -21,7 +21,7 @@ let outputs: string[] = [];
 let inputs: string[] = [];
 let tool: Tool = "draw";
 let gridTicks = SNAPS.find((s) => s.label === "1/16")!.ticks;
-let trackId = localStorage.getItem("steamtakt.track") ?? "";
+let trackId = localStorage.getItem("takt.track") ?? "";
 let statusTimer = 0;
 let statusHold = 0; // timestamp until which a transient message stays
 
@@ -138,10 +138,10 @@ $<HTMLSelectElement>("snap").onchange = (e) => {
 
 function persistCheckbox(id: string) {
   const el = $<HTMLInputElement>(id);
-  const saved = localStorage.getItem(`steamtakt.${id}`);
+  const saved = localStorage.getItem(`takt.${id}`);
   if (saved != null) el.checked = saved === "1";
   el.addEventListener("change", () => {
-    localStorage.setItem(`steamtakt.${id}`, el.checked ? "1" : "0");
+    localStorage.setItem(`takt.${id}`, el.checked ? "1" : "0");
     roll.invalidate();
   });
 }
@@ -207,7 +207,7 @@ $<HTMLSelectElement>("scale").onchange = (e) => {
 };
 $<HTMLSelectElement>("track").onchange = (e) => {
   trackId = (e.target as HTMLSelectElement).value;
-  localStorage.setItem("steamtakt.track", trackId);
+  localStorage.setItem("takt.track", trackId);
   roll.clearSelection();
   syncFocus();
   render();
@@ -284,7 +284,7 @@ $("addtrack").onclick = async () => {
   const ack = await send({ op: "addTrack", track: t });
   if (ack.ok) {
     trackId = t.id;
-    localStorage.setItem("steamtakt.track", trackId);
+    localStorage.setItem("takt.track", trackId);
     syncFocus();
     render();
   }
@@ -328,7 +328,7 @@ async function exportMid(tracks?: string[]) {
   const ack = await client.exportMid(tracks);
   if (ack.ok && ack.data) {
     const t = track();
-    download(tracks && t ? `${state?.project.name ?? "steamtakt"}-${t.id}.mid` : (ack.name ?? "steamtakt.mid"), ack.data);
+    download(tracks && t ? `${state?.project.name ?? "takt"}-${t.id}.mid` : (ack.name ?? "takt.mid"), ack.data);
   }
 }
 $("export").onclick = () => {

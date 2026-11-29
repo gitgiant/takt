@@ -1,4 +1,4 @@
-//! Steamtakt daemon library: project model, command engine, storage, AI clips,
+//! Takt daemon library: project model, command engine, storage, AI clips,
 //! MIDI clock/scheduler, device profiles, MIDI input, .mid files, DX7 SysEx
 //! and the WebSocket server.
 

@@ -65,21 +65,21 @@ mod real {
 
     impl MidiBackend for Midir {
         fn output_names(&self) -> Vec<String> {
-            let Ok(out) = MidiOutput::new("steamtakt") else { return vec![] };
+            let Ok(out) = MidiOutput::new("takt") else { return vec![] };
             out.ports().iter().filter_map(|p| out.port_name(p).ok()).collect()
         }
         fn input_names(&self) -> Vec<String> {
-            let Ok(inp) = MidiInput::new("steamtakt") else { return vec![] };
+            let Ok(inp) = MidiInput::new("takt") else { return vec![] };
             inp.ports().iter().filter_map(|p| inp.port_name(p).ok()).collect()
         }
         fn open_output(&self, pattern: &str) -> Result<(String, Box<dyn MidiOut>)> {
-            let out = MidiOutput::new("steamtakt")?;
+            let out = MidiOutput::new("takt")?;
             let ports = out.ports();
             let names: Vec<String> = ports.iter().map(|p| out.port_name(p).unwrap_or_default()).collect();
             let i = pick(&names, pattern).ok_or_else(|| anyhow!("no MIDI output matching '{pattern}'"))?;
             let name = names[i].clone();
             let conn = out
-                .connect(&ports[i], "steamtakt-out")
+                .connect(&ports[i], "takt-out")
                 .map_err(|e| anyhow!("open '{name}': {e} (port may be in use by another app)"))?;
             Ok((name, Box::new(Conn(conn))))
         }
@@ -88,7 +88,7 @@ mod real {
             pattern: &str,
             mut on_msg: Box<dyn FnMut(Instant, &[u8]) + Send>,
         ) -> Result<(String, Box<dyn Send>)> {
-            let mut inp = MidiInput::new("steamtakt")?;
+            let mut inp = MidiInput::new("takt")?;
             // Drop SysEx and timing (clock, active sensing) at the driver.
             inp.ignore(midir::Ignore::All);
             let ports = inp.ports();
@@ -96,7 +96,7 @@ mod real {
             let i = pick(&names, pattern).ok_or_else(|| anyhow!("no MIDI input matching '{pattern}'"))?;
             let name = names[i].clone();
             let conn = inp
-                .connect(&ports[i], "steamtakt-in", move |_, msg, _| on_msg(Instant::now(), msg), ())
+                .connect(&ports[i], "takt-in", move |_, msg, _| on_msg(Instant::now(), msg), ())
                 .map_err(|e| anyhow!("open '{name}': {e} (port may be in use by another app)"))?;
             Ok((name, Box::new(conn)))
         }

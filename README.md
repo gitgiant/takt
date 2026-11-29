@@ -1,6 +1,6 @@
-# Steamtakt
+# Takt
 
-MIDI composition and sequencing for external synths: a Rust daemon (`steamtaktd`) that owns MIDI, clock and project state, and an FL Studio-style piano roll in the browser. See [prd.md](prd.md).
+MIDI composition and sequencing for external synths: a Rust daemon (`taktd`) that owns MIDI, clock and project state, and an FL Studio-style piano roll in the browser. See [prd.md](prd.md).
 
 Status: **M0 spike, M1 piano roll, M2 tracks.** AI, timeline and patches are later milestones.
 
@@ -10,7 +10,7 @@ Status: **M0 spike, M1 piano roll, M2 tracks.** AI, timeline and patches are lat
 # once
 cd ui; npm install; npm run build; cd ..
 # daemon + UI on http://127.0.0.1:7878
-cargo run --release -p steamtaktd -- serve --project projects\my-song
+cargo run --release -p taktd -- serve --project projects\my-song
 ```
 
 Open http://127.0.0.1:7878 in Chrome or Edge, pick a **Device** (fills in the port when one matches) or a **Port** and **Ch** for the track, and press Space.
@@ -28,11 +28,11 @@ Each track has a device profile, an output port and channel, swing, and one loop
 
 | Command | What it does |
 | --- | --- |
-| `steamtaktd serve [--project DIR] [--bind ADDR] [--token T] [--allow-host NAME]` | Daemon + UI. Binding beyond loopback requires `--token` (or `STEAMTAKT_TOKEN`). |
-| `steamtaktd ports` | List MIDI inputs and outputs. |
-| `steamtaktd spike [--seconds 10] [--bpm 120] [--port NAME]...` | M0: quarter notes + MIDI clock to every output (or the named ones), then a scheduler-lateness report. |
-| `steamtaktd send-voice --port NAME [--channel 1] [--syx F \| --json F] [--export F]` | Send a DX7 voice (INIT VOICE by default) to the edit buffer. |
-| `steamtaktd loopback [--port loopMIDI]` | Plays 16ths into a loopMIDI port and measures arrival deviation from the grid. |
+| `taktd serve [--project DIR] [--bind ADDR] [--token T] [--allow-host NAME]` | Daemon + UI. Binding beyond loopback requires `--token` (or `TAKT_TOKEN`). |
+| `taktd ports` | List MIDI inputs and outputs. |
+| `taktd spike [--seconds 10] [--bpm 120] [--port NAME]...` | M0: quarter notes + MIDI clock to every output (or the named ones), then a scheduler-lateness report. |
+| `taktd send-voice --port NAME [--channel 1] [--syx F \| --json F] [--export F]` | Send a DX7 voice (INIT VOICE by default) to the edit buffer. |
+| `taktd loopback [--port loopMIDI]` | Plays 16ths into a loopMIDI port and measures arrival deviation from the grid. |
 
 Port names match by case-insensitive substring, e.g. `--port fm-1`.
 

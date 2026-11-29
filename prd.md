@@ -1,10 +1,10 @@
-# Steamtakt PRD
+# Takt PRD
 
 As of 2026-11-28. Supersedes the browser-prototype draft; reflects the grilling session decisions.
 
 ## Summary
 
-Steamtakt is a MIDI composition and sequencing tool for external synths: a Rust daemon that owns MIDI, clock, project state and AI calls, with an FL Studio-style piano roll and song timeline in the browser. Claude writes and varies MIDI from text prompts or from existing notes, and designs FM patches.
+Takt is a MIDI composition and sequencing tool for external synths: a Rust daemon that owns MIDI, clock, project state and AI calls, with an FL Studio-style piano roll and song timeline in the browser. Claude writes and varies MIDI from text prompts or from existing notes, and designs FM patches.
 
 Target for v1: Windows desktop "old", Chrome or Edge. Steam Deck returns later.
 
@@ -49,7 +49,7 @@ Rules:
 ## Architecture
 
 ```
-Browser UI (TypeScript, canvas)  <-- WebSocket -->  steamtaktd (Rust)
+Browser UI (TypeScript, canvas)  <-- WebSocket -->  taktd (Rust)
                                                      |- clock + scheduler
                                                      |- MIDI I/O (WinMM via midir)
                                                      |- project store (JSON folder)

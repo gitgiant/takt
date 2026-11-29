@@ -4,14 +4,14 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use steamtaktd::dx7::Voice;
-use steamtaktd::midi::{self, MidiBackend};
-use steamtaktd::model::{Clip, Note, PPQ};
-use steamtaktd::player::{PlayTrack, Player, Snapshot};
-use steamtaktd::server;
+use taktd::dx7::Voice;
+use taktd::midi::{self, MidiBackend};
+use taktd::model::{Clip, Note, PPQ};
+use taktd::player::{PlayTrack, Player, Snapshot};
+use taktd::server;
 
 #[derive(Parser)]
-#[command(name = "steamtaktd", version, about = "Steamtakt daemon: MIDI, clock and project state")]
+#[command(name = "taktd", version, about = "Takt daemon: MIDI, clock and project state")]
 struct Cli {
     #[command(subcommand)]
     cmd: Option<Cmd>,
@@ -27,7 +27,7 @@ enum Cmd {
         #[arg(long, default_value = "127.0.0.1:7878")]
         bind: SocketAddr,
         /// Bearer token for non-loopback clients (required to bind beyond loopback).
-        #[arg(long, env = "STEAMTAKT_TOKEN")]
+        #[arg(long, env = "TAKT_TOKEN")]
         token: Option<String>,
         /// Extra Host names to accept, e.g. a Tailscale machine name.
         #[arg(long)]
@@ -36,10 +36,10 @@ enum Cmd {
         #[arg(long)]
         ui: Option<PathBuf>,
         /// Model for writing from scratch. AI needs ANTHROPIC_API_KEY.
-        #[arg(long, env = "STEAMTAKT_AI_MODEL", default_value = "claude-opus-5-5")]
+        #[arg(long, env = "TAKT_AI_MODEL", default_value = "claude-opus-5-5")]
         ai_model: String,
         /// Model for variations and other edits of existing notes.
-        #[arg(long, env = "STEAMTAKT_AI_FAST_MODEL", default_value = "claude-haiku-5-5")]
+        #[arg(long, env = "TAKT_AI_FAST_MODEL", default_value = "claude-haiku-5-5")]
         ai_fast_model: String,
     },
     /// List MIDI ports.
@@ -86,7 +86,7 @@ enum Cmd {
 fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "steamtaktd=info".into()),
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "taktd=info".into()),
         )
         .init();
     let cli = Cli::parse();
@@ -94,16 +94,16 @@ fn main() -> Result<()> {
     match cli.cmd.unwrap_or(Cmd::Serve {
         project: "projects/default".into(),
         bind: "127.0.0.1:7878".parse()?,
-        token: std::env::var("STEAMTAKT_TOKEN").ok(),
+        token: std::env::var("TAKT_TOKEN").ok(),
         allow_host: vec![],
         ui: None,
-        ai_model: std::env::var("STEAMTAKT_AI_MODEL").unwrap_or_else(|_| "claude-opus-5-5".into()),
-        ai_fast_model: std::env::var("STEAMTAKT_AI_FAST_MODEL").unwrap_or_else(|_| "claude-haiku-5-5".into()),
+        ai_model: std::env::var("TAKT_AI_MODEL").unwrap_or_else(|_| "claude-opus-5-5".into()),
+        ai_fast_model: std::env::var("TAKT_AI_FAST_MODEL").unwrap_or_else(|_| "claude-haiku-5-5".into()),
     }) {
         Cmd::Serve { project, bind, token, allow_host, ui, ai_model, ai_fast_model } => {
             let ui_dir = ui.unwrap_or_else(default_ui_dir);
             let rt = tokio::runtime::Runtime::new()?;
-            let ai = steamtaktd::ai::Config { model: ai_model, fast_model: ai_fast_model };
+            let ai = taktd::ai::Config { model: ai_model, fast_model: ai_fast_model };
             rt.block_on(server::serve(
                 server::Config { project_dir: project, bind, token, allow_hosts: allow_host, ui_dir, ai },
                 backend,

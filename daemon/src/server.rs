@@ -390,7 +390,7 @@ async fn client(mut socket: WebSocket, app: Arc<App>, peer: SocketAddr) {
 
 pub async fn serve(cfg: Config, backend: Arc<dyn MidiBackend>) -> anyhow::Result<()> {
     if !cfg.bind.ip().is_loopback() && cfg.token.is_none() {
-        anyhow::bail!("binding to {} requires --token (or STEAMTAKT_TOKEN)", cfg.bind);
+        anyhow::bail!("binding to {} requires --token (or TAKT_TOKEN)", cfg.bind);
     }
     let name = cfg.project_dir.file_name().and_then(|n| n.to_str()).unwrap_or("untitled").to_string();
     let project = store::load_or_create(&cfg.project_dir, &name)?;

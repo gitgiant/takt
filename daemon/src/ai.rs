@@ -258,7 +258,7 @@ pub fn system_prompt(profiles: &Profiles) -> String {
     )
 }
 
-const SYSTEM: &str = r#"You write MIDI note parts for Steamtakt, a sequencer that plays external hardware synths in a loop. Each request gives you the clip being edited as JSON, then the musician's request in plain words.
+const SYSTEM: &str = r#"You write MIDI note parts for Takt, a sequencer that plays external hardware synths in a loop. Each request gives you the clip being edited as JSON, then the musician's request in plain words.
 
 Time is in ticks at 960 per quarter note: a 16th is 240, an 8th 480, a beat 960, a 4/4 bar 3840. Notes are [pitch, start, length, velocity] with MIDI pitch (60 = middle C), start in ticks from the clip start, length in ticks, velocity 1-127. The clip loops, so its end leads back into its start; write parts that loop well.
 
