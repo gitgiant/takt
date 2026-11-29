@@ -1,0 +1,531 @@
+//! HTTP + WebSocket front end. The daemon is the source of truth: clients
+//! send commands, the daemon applies and persists them and broadcasts the
+//! new state to every client.
+
+use crate::engine::{Command, Engine};
+use crate::input::Input;
+use crate::midi::MidiBackend;
+use crate::model::{Note, PPQ};
+use crate::player::{Player, Snapshot};
+use crate::{profile, smf, store};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as B64;
+use axum::{
+    Router,
+    extract::{
+        ConnectInfo, Query, State,
+        ws::{Message, WebSocket, WebSocketUpgrade},
+    },
+    http::{HeaderMap, StatusCode, header},
+    response::{IntoResponse, Response},
+    routing::get,
+};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::sync::broadcast;
+use tower_http::services::ServeDir;
+
+pub struct Config {
+    pub project_dir: PathBuf,
+    pub bind: SocketAddr,
+    pub token: Option<String>,
+    /// Extra host names accepted in the Host header (e.g. a Tailscale name).
+    pub allow_hosts: Vec<String>,
+    pub ui_dir: PathBuf,
+}
+
+pub struct App {
+    engine: Mutex<Engine>,
+    player: Player,
+    input: Arc<Input>,
+    backend: Arc<dyn MidiBackend>,
+    tx: broadcast::Sender<Arc<str>>,
+    dir: PathBuf,
+    token: Option<String>,
+    allow_hosts: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "camelCase", rename_all_fields = "camelCase")]
+enum ClientMsg {
+    Cmd { req_id: Option<u64>, cmd: Command },
+    Play { from_tick: Option<u64> },
+    Stop,
+    Save { req_id: Option<u64> },
+    Ports,
+    /// The track this client is editing; the input keyboard plays and records into it.
+    Focus { track: Option<String> },
+    /// Arm or disarm recording. Disarming commits the take.
+    Record { on: bool },
+    /// Replace a clip's notes with a `.mid` file (base64), as one undo step.
+    ImportMid { req_id: Option<u64>, clip: String, data: String },
+    /// Export tracks (default: what playback plays) to a `.mid` file.
+    ExportMid { req_id: Option<u64>, tracks: Option<Vec<String>>, bars: Option<u32> },
+}
+
+const MAX_CLIP_TICKS: u32 = PPQ * 4 * 256;
+
+impl App {
+    fn state_msg(&self) -> String {
+        let e = self.engine.lock().unwrap();
+        json!({
+            "type": "state",
+            "rev": e.rev,
+            "project": e.project,
+            "canUndo": e.can_undo(),
+            "canRedo": e.can_redo(),
+            "devices": e.profiles.values().collect::<Vec<_>>(),
+        })
+        .to_string()
+    }
+
+    fn transport_msg(&self) -> String {
+        json!({
+            "type": "transport",
+            "playing": self.player.is_playing(),
+            "tick": self.player.tick(),
+            "portErrors": *self.player.status.port_errors.lock().unwrap(),
+            "jitter": self.player.status.jitter(),
+            "input": self.input.status(),
+        })
+        .to_string()
+    }
+
+    fn broadcast(&self, msg: String) {
+        let _ = self.tx.send(msg.into());
+    }
+
+    /// Apply a command and push the result to the player, the input and every client.
+    fn apply(&self, cmd: Command) -> Result<(crate::engine::Outcome, u64), String> {
+        let (res, rev, input) = {
+            let mut e = self.engine.lock().unwrap();
+            let before = e.project.meta.input.clone();
+            let r = e.apply(cmd);
+            if r.is_ok() {
+                self.player.update(Snapshot::from_project(&e.project));
+                self.input.refresh(&e.project);
+            }
+            let input = &e.project.meta.input;
+            (r, e.rev, (*input != before).then(|| input.clone()))
+        };
+        let out = res?;
+        if let Some(pattern) = input {
+            self.input.open(self.backend.as_ref(), &pattern);
+            self.broadcast(self.transport_msg());
+        }
+        self.broadcast(self.state_msg());
+        Ok((out, rev))
+    }
+
+    fn ack(req_id: Option<u64>, r: Result<(crate::engine::Outcome, u64), String>) -> String {
+        match r {
+            // `rev` lets the client drop its optimistic overlay once it has this state.
+            Ok((out, rev)) => json!({"type":"ack","reqId":req_id,"ok":true,"ids":out.ids,"rev":rev}).to_string(),
+            Err(err) => json!({"type":"ack","reqId":req_id,"ok":false,"error":err}).to_string(),
+        }
+    }
+
+    /// Commit the recorded take, if any, as one undo step.
+    fn commit_take(&self) {
+        if let Some((clip, notes)) = self.input.finish_take() {
+            let n = notes.len();
+            match self.apply(Command::AddNotes { clip: clip.clone(), notes }) {
+                Ok(_) => tracing::info!("recorded {n} notes into '{clip}'"),
+                Err(e) => tracing::warn!("dropped take for '{clip}': {e}"),
+            }
+        }
+    }
+
+    fn import_mid(&self, clip: &str, data: &str) -> Result<(crate::engine::Outcome, u64, smf::Imported), String> {
+        let bytes = B64.decode(data.trim()).map_err(|e| format!("bad file data: {e}"))?;
+        let mut im = smf::import(&bytes, MAX_CLIP_TICKS)?;
+        let existing: Vec<u64> = {
+            let e = self.engine.lock().unwrap();
+            e.project.clips.get(clip).ok_or_else(|| format!("no clip '{clip}'"))?.notes.iter().map(|n| n.id).collect()
+        };
+        let notes: Vec<Note> = std::mem::take(&mut im.notes);
+        let (out, rev) = self.apply(Command::Batch {
+            cmds: vec![
+                Command::DeleteNotes { clip: clip.into(), ids: existing },
+                Command::SetClip { clip: clip.into(), length_ticks: Some(im.length_ticks), key: None, scale: None },
+                Command::AddNotes { clip: clip.into(), notes },
+            ],
+        })?;
+        Ok((out, rev, im))
+    }
+
+    /// Returns a reply for the sending client, if any.
+    async fn handle(self: &Arc<Self>, msg: ClientMsg) -> Option<String> {
+        match msg {
+            ClientMsg::Cmd { req_id, cmd } => Some(Self::ack(req_id, self.apply(cmd))),
+            ClientMsg::Play { from_tick } => {
+                self.commit_take();
+                self.player.play(from_tick.unwrap_or(0));
+                None
+            }
+            ClientMsg::Stop => {
+                self.commit_take();
+                self.player.stop();
+                None
+            }
+            ClientMsg::Focus { track } => {
+                self.input.focus(track, &self.engine.lock().unwrap().project);
+                None
+            }
+            ClientMsg::Record { on } => {
+                if !on {
+                    self.commit_take();
+                }
+                self.input.set_armed(on);
+                self.broadcast(self.transport_msg());
+                None
+            }
+            ClientMsg::ImportMid { req_id, clip, data } => Some(match self.import_mid(&clip, &data) {
+                Ok((out, rev, im)) => json!({
+                    "type":"ack","reqId":req_id,"ok":true,"ids":out.ids,"rev":rev,
+                    "bpm":im.bpm,"dropped":im.dropped,"lengthTicks":im.length_ticks,
+                })
+                .to_string(),
+                Err(err) => json!({"type":"ack","reqId":req_id,"ok":false,"error":err}).to_string(),
+            }),
+            ClientMsg::ExportMid { req_id, tracks, bars } => {
+                let r = {
+                    let e = self.engine.lock().unwrap();
+                    let len = bars.map(|b| b.clamp(1, 256) * PPQ * 4);
+                    smf::export(&e.project, tracks.as_deref(), len).map(|b| (e.project.meta.name.clone(), b))
+                };
+                Some(match r {
+                    Ok((name, bytes)) => json!({
+                        "type":"ack","reqId":req_id,"ok":true,"name":format!("{name}.mid"),"data":B64.encode(bytes),
+                    })
+                    .to_string(),
+                    Err(err) => json!({"type":"ack","reqId":req_id,"ok":false,"error":err}).to_string(),
+                })
+            }
+            ClientMsg::Save { req_id } => {
+                let r = self.save_now().await;
+                Some(json!({"type":"ack","reqId":req_id,"ok":r.is_ok(),"error":r.err().map(|e| e.to_string())}).to_string())
+            }
+            ClientMsg::Ports => {
+                let b = self.backend.clone();
+                let (outputs, inputs) = tokio::task::spawn_blocking(move || (b.output_names(), b.input_names()))
+                    .await
+                    .unwrap_or_default();
+                Some(json!({"type":"ports","outputs":outputs,"inputs":inputs}).to_string())
+            }
+        }
+    }
+
+    pub async fn save_now(self: &Arc<Self>) -> anyhow::Result<()> {
+        let project = {
+            let mut e = self.engine.lock().unwrap();
+            e.dirty = false;
+            e.project.clone()
+        };
+        let dir = self.dir.clone();
+        let r = tokio::task::spawn_blocking(move || store::save(&dir, &project)).await?;
+        if r.is_err() {
+            self.engine.lock().unwrap().dirty = true;
+        }
+        r
+    }
+
+    /// Host must be loopback or explicitly allowed (DNS-rebinding guard);
+    /// Origin, when sent, must be this same host (cross-site WebSocket guard);
+    /// non-loopback peers need the bearer token.
+    fn authorize(&self, peer: SocketAddr, headers: &HeaderMap, query_token: Option<&str>) -> Result<(), &'static str> {
+        let host = headers.get(header::HOST).and_then(|h| h.to_str().ok()).ok_or("missing Host")?;
+        let host_name = host_without_port(host);
+        let host_ok = matches!(host_name, "localhost" | "127.0.0.1" | "[::1]")
+            || self.allow_hosts.iter().any(|h| h.eq_ignore_ascii_case(host_name));
+        if !host_ok {
+            return Err("Host not allowed");
+        }
+        if let Some(origin) = headers.get(header::ORIGIN) {
+            let origin = origin.to_str().map_err(|_| "bad Origin")?;
+            let same = origin.strip_prefix("http://").or_else(|| origin.strip_prefix("https://"));
+            if same.map(|o| !o.eq_ignore_ascii_case(host)).unwrap_or(true) {
+                return Err("Origin not allowed");
+            }
+        }
+        if !peer.ip().is_loopback() {
+            let expected = self.token.as_deref().ok_or("remote access disabled")?;
+            let bearer = headers
+                .get(header::AUTHORIZATION)
+                .and_then(|h| h.to_str().ok())
+                .and_then(|h| h.strip_prefix("Bearer "));
+            let given = bearer.or(query_token).ok_or("token required")?;
+            if !constant_time_eq(given.as_bytes(), expected.as_bytes()) {
+                return Err("bad token");
+            }
+        }
+        Ok(())
+    }
+}
+
+fn host_without_port(host: &str) -> &str {
+    if host.starts_with('[') {
+        return host.split_inclusive(']').next().unwrap_or(host);
+    }
+    host.rsplit_once(':').map(|(h, _)| h).unwrap_or(host)
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+async fn ws_handler(
+    ws: WebSocketUpgrade,
+    State(app): State<Arc<App>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    if let Err(why) = app.authorize(peer, &headers, q.get("token").map(|s| s.as_str())) {
+        tracing::warn!("rejected WebSocket from {peer}: {why}");
+        return (StatusCode::FORBIDDEN, why).into_response();
+    }
+    ws.on_upgrade(move |socket| client(socket, app, peer))
+}
+
+async fn client(mut socket: WebSocket, app: Arc<App>, peer: SocketAddr) {
+    tracing::info!("client connected: {peer}");
+    let mut rx = app.tx.subscribe();
+    let hello = json!({"type":"hello","ppq":crate::model::PPQ,"version":env!("CARGO_PKG_VERSION")}).to_string();
+    for m in [hello, app.state_msg(), app.transport_msg()] {
+        if socket.send(Message::Text(m.into())).await.is_err() {
+            return;
+        }
+    }
+    loop {
+        tokio::select! {
+            incoming = socket.recv() => {
+                let Some(Ok(msg)) = incoming else { break };
+                let text = match msg {
+                    Message::Text(t) => t,
+                    Message::Close(_) => break,
+                    _ => continue,
+                };
+                let reply = match serde_json::from_str::<ClientMsg>(&text) {
+                    Ok(m) => app.handle(m).await,
+                    Err(e) => {
+                        let req = serde_json::from_str::<Value>(&text).ok().and_then(|v| v.get("reqId").cloned());
+                        Some(json!({"type":"ack","reqId":req,"ok":false,"error":format!("bad message: {e}")}).to_string())
+                    }
+                };
+                if let Some(r) = reply {
+                    if socket.send(Message::Text(r.into())).await.is_err() { break; }
+                }
+            }
+            out = rx.recv() => {
+                match out {
+                    Ok(m) => if socket.send(Message::Text(m.to_string().into())).await.is_err() { break },
+                    // Too slow to keep up: resync with the full state.
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        if socket.send(Message::Text(app.state_msg().into())).await.is_err() { break }
+                    }
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        }
+    }
+    tracing::info!("client disconnected: {peer}");
+}
+
+pub async fn serve(cfg: Config, backend: Arc<dyn MidiBackend>) -> anyhow::Result<()> {
+    if !cfg.bind.ip().is_loopback() && cfg.token.is_none() {
+        anyhow::bail!("binding to {} requires --token (or STEAMTAKT_TOKEN)", cfg.bind);
+    }
+    let name = cfg.project_dir.file_name().and_then(|n| n.to_str()).unwrap_or("untitled").to_string();
+    let project = store::load_or_create(&cfg.project_dir, &name)?;
+    let profiles = profile::load(&cfg.project_dir)?;
+    tracing::info!(
+        "project '{}' at {} ({} device profiles)",
+        project.meta.name,
+        cfg.project_dir.display(),
+        profiles.len()
+    );
+    let player = Player::spawn(backend.clone(), Snapshot::from_project(&project));
+    let input = Input::new(player.thru(), player.status.clone());
+    input.refresh(&project);
+    input.open(backend.as_ref(), &project.meta.input);
+    let (tx, _) = broadcast::channel(256);
+    let app = Arc::new(App {
+        engine: Mutex::new(Engine::with_profiles(project, profiles)),
+        player,
+        input,
+        backend,
+        tx,
+        dir: cfg.project_dir.clone(),
+        token: cfg.token,
+        allow_hosts: cfg.allow_hosts,
+    });
+
+    // Auto-save shortly after edits.
+    {
+        let app = app.clone();
+        tokio::spawn(async move {
+            let mut iv = tokio::time::interval(Duration::from_millis(750));
+            loop {
+                iv.tick().await;
+                if app.engine.lock().unwrap().dirty {
+                    if let Err(e) = app.save_now().await {
+                        tracing::error!("auto-save failed: {e:#}");
+                    }
+                }
+            }
+        });
+    }
+    // Reopen the input keyboard if it was unplugged or missing at start.
+    {
+        let app = app.clone();
+        tokio::spawn(async move {
+            let mut iv = tokio::time::interval(Duration::from_secs(3));
+            loop {
+                iv.tick().await;
+                let pattern = app.engine.lock().unwrap().project.meta.input.clone();
+                let a = app.clone();
+                let _ = tokio::task::spawn_blocking(move || a.input.open(a.backend.as_ref(), &pattern)).await;
+            }
+        });
+    }
+    // Playhead updates.
+    {
+        let app = app.clone();
+        tokio::spawn(async move {
+            let mut iv = tokio::time::interval(Duration::from_millis(33));
+            let mut was_playing = false;
+            loop {
+                iv.tick().await;
+                let playing = app.player.is_playing();
+                if (playing || was_playing) && app.tx.receiver_count() > 0 {
+                    app.broadcast(app.transport_msg());
+                }
+                was_playing = playing;
+            }
+        });
+    }
+
+    if !cfg.ui_dir.join("index.html").exists() {
+        tracing::warn!("UI not found at {} (run `npm run build` in ui/)", cfg.ui_dir.display());
+    }
+    let router = Router::new()
+        .route("/ws", get(ws_handler))
+        .fallback_service(ServeDir::new(&cfg.ui_dir))
+        .with_state(app.clone());
+    let listener = tokio::net::TcpListener::bind(cfg.bind).await?;
+    tracing::info!("listening on http://{}", cfg.bind);
+    axum::serve(listener, router.into_make_service_with_connect_info::<SocketAddr>())
+        .with_graceful_shutdown(async {
+            let _ = tokio::signal::ctrl_c().await;
+        })
+        .await?;
+    app.commit_take();
+    app.player.stop();
+    app.save_now().await?;
+    tracing::info!("saved, bye");
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::midi::Mock;
+    use crate::model::Project;
+
+    fn app(token: Option<&str>) -> App {
+        let backend: Arc<dyn MidiBackend> = Arc::new(Mock::new(vec![]));
+        let player = Player::spawn(backend.clone(), Snapshot::default());
+        App {
+            engine: Mutex::new(Engine::new(Project::new("t"))),
+            input: Input::new(player.thru(), player.status.clone()),
+            player,
+            backend,
+            tx: broadcast::channel(4).0,
+            dir: PathBuf::new(),
+            token: token.map(String::from),
+            allow_hosts: vec!["old.tail1234.ts.net".into()],
+        }
+    }
+
+    fn headers(host: &str, origin: Option<&str>, auth: Option<&str>) -> HeaderMap {
+        let mut h = HeaderMap::new();
+        h.insert(header::HOST, host.parse().unwrap());
+        if let Some(o) = origin {
+            h.insert(header::ORIGIN, o.parse().unwrap());
+        }
+        if let Some(a) = auth {
+            h.insert(header::AUTHORIZATION, a.parse().unwrap());
+        }
+        h
+    }
+
+    #[test]
+    fn auth_rules() {
+        let a = app(Some("s3cret"));
+        let local: SocketAddr = "127.0.0.1:5000".parse().unwrap();
+        let remote: SocketAddr = "100.64.0.2:5000".parse().unwrap();
+        let ok = |p, h: &HeaderMap, q| a.authorize(p, h, q).is_ok();
+
+        assert!(ok(local, &headers("127.0.0.1:7878", Some("http://127.0.0.1:7878"), None), None));
+        assert!(ok(local, &headers("localhost:7878", None, None), None));
+        // cross-site page
+        assert!(!ok(local, &headers("127.0.0.1:7878", Some("http://evil.example"), None), None));
+        // DNS rebinding: attacker host resolving to loopback
+        assert!(!ok(local, &headers("evil.example:7878", Some("http://evil.example:7878"), None), None));
+        // remote peers need the token
+        let ts = headers("old.tail1234.ts.net:7878", Some("http://old.tail1234.ts.net:7878"), None);
+        assert!(!ok(remote, &ts, None));
+        assert!(!ok(remote, &ts, Some("wrong")));
+        assert!(ok(remote, &ts, Some("s3cret")));
+        let bearer = headers("old.tail1234.ts.net:7878", None, Some("Bearer s3cret"));
+        assert!(ok(remote, &bearer, None));
+        assert!(!app(None).authorize(remote, &ts, Some("s3cret")).is_ok());
+    }
+
+    #[test]
+    fn client_message_shapes() {
+        let m: ClientMsg = serde_json::from_str(r#"{"type":"cmd","reqId":4,"cmd":{"op":"undo"}}"#).unwrap();
+        assert!(matches!(m, ClientMsg::Cmd { req_id: Some(4), cmd: Command::Undo }));
+        let m: ClientMsg = serde_json::from_str(r#"{"type":"play","fromTick":960}"#).unwrap();
+        assert!(matches!(m, ClientMsg::Play { from_tick: Some(960) }));
+        let m: ClientMsg = serde_json::from_str(r#"{"type":"focus","track":"track-2"}"#).unwrap();
+        assert!(matches!(m, ClientMsg::Focus { track: Some(_) }));
+        let m: ClientMsg = serde_json::from_str(r#"{"type":"exportMid","reqId":1}"#).unwrap();
+        assert!(matches!(m, ClientMsg::ExportMid { tracks: None, bars: None, .. }));
+    }
+
+    #[tokio::test]
+    async fn import_replaces_clip_in_one_undo_step() {
+        let a = Arc::new(app(None));
+        let note = Note { id: 0, pitch: 50, start: 0, length: 100, velocity: 100, muted: false };
+        a.apply(Command::AddNotes { clip: "clip-1".into(), notes: vec![note] }).unwrap();
+        let bytes = {
+            let mut p = Project::new("x");
+            let c = p.clips.get_mut("clip-1").unwrap();
+            c.length_ticks = PPQ * 4 * 2;
+            c.notes = vec![Note { id: 1, pitch: 62, start: 4000, length: 240, velocity: 90, muted: false }];
+            smf::export(&p, None, None).unwrap()
+        };
+        let reply = a
+            .handle(ClientMsg::ImportMid { req_id: Some(7), clip: "clip-1".into(), data: B64.encode(bytes) })
+            .await
+            .unwrap();
+        assert!(reply.contains(r#""ok":true"#), "{reply}");
+        {
+            let e = a.engine.lock().unwrap();
+            let c = &e.project.clips["clip-1"];
+            assert_eq!(c.length_ticks, PPQ * 8);
+            assert_eq!(c.notes.iter().map(|n| (n.pitch, n.start)).collect::<Vec<_>>(), vec![(62, 4000)]);
+        }
+        a.apply(Command::Undo).unwrap();
+        let e = a.engine.lock().unwrap();
+        assert_eq!(e.project.clips["clip-1"].notes[0].pitch, 50);
+        assert_eq!(e.project.clips["clip-1"].length_ticks, PPQ * 16);
+    }
+}

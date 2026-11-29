@@ -1,0 +1,12 @@
+{
+  "id": "nts1mk2",
+  "name": "Korg NTS-1 mkII",
+  "port": "NTS-1",
+  "channel": 1,
+  "noteRange": [0, 127],
+  "voices": 1,
+  "role": "Mono bass, lead",
+  "patch": "none",
+  "cc": [],
+  "notes": "Mono by default. Note range and CC map not yet verified against the manual."
+}

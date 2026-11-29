@@ -1,0 +1,13 @@
+{
+  "id": "microfreak",
+  "name": "Arturia MicroFreak",
+  "port": "MicroFreak",
+  "channel": 1,
+  "noteRange": [0, 127],
+  "voices": 4,
+  "paraphonic": true,
+  "role": "Leads, plucks, short chords",
+  "patch": "programChange",
+  "cc": [],
+  "notes": "Note range and CC map not yet verified against the manual."
+}

@@ -88,6 +88,7 @@ Times in ticks at 960 PPQ.
 my-song/
   project.json        tempo, key, tracks, device assignments, timeline
   clips/*.json        one file per clip
+  devices/*.json      optional device profile overrides (built-ins ship with the daemon)
   patches/*.syx       DX7 voices, plus *.json with named parameters
   history/            per-clip variation history and AI conversations
 ```

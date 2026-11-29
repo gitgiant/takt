@@ -1,0 +1,222 @@
+//! Standard MIDI File import and export.
+
+use crate::model::{Note, PPQ, Project};
+use crate::player::{swung_length, swung_start};
+use midly::num::{u4, u7, u15, u24, u28};
+use midly::{Format, Header, MetaMessage, MidiMessage, Smf, Timing, TrackEvent, TrackEventKind};
+use std::collections::HashMap;
+
+const BAR: u32 = PPQ * 4;
+
+#[derive(Debug)]
+pub struct Imported {
+    /// All tracks and channels merged, rescaled to [`PPQ`], ids unset.
+    pub notes: Vec<Note>,
+    /// Whole bars covering the notes, between one bar and `max_len`.
+    pub length_ticks: u32,
+    pub bpm: Option<f64>,
+    pub dropped: usize,
+}
+
+/// Parse a `.mid` file. Notes starting at or past `max_len` are dropped.
+pub fn import(bytes: &[u8], max_len: u32) -> Result<Imported, String> {
+    let smf = Smf::parse(bytes).map_err(|e| format!("not a MIDI file: {e}"))?;
+    let ppq = match smf.header.timing {
+        Timing::Metrical(t) if t.as_int() > 0 => t.as_int() as u64,
+        _ => return Err("SMPTE-timed MIDI files are not supported".into()),
+    };
+    let scale = |t: u64| (t * PPQ as u64 + ppq / 2) / ppq;
+    let mut notes = vec![];
+    let mut bpm = None;
+    let mut dropped = 0;
+    for track in &smf.tracks {
+        let mut now: u64 = 0;
+        let mut open: HashMap<(u8, u8), (u64, u8)> = HashMap::new();
+        let mut close = |open: &mut HashMap<(u8, u8), (u64, u8)>, key: (u8, u8), end: u64, notes: &mut Vec<Note>| {
+            if let Some((start, velocity)) = open.remove(&key) {
+                let (s, e) = (scale(start), scale(end));
+                if s >= max_len as u64 {
+                    dropped += 1;
+                    return;
+                }
+                notes.push(Note {
+                    id: 0,
+                    pitch: key.1,
+                    start: s as u32,
+                    length: e.saturating_sub(s).clamp(1, max_len as u64) as u32,
+                    velocity: velocity.clamp(1, 127),
+                    muted: false,
+                });
+            }
+        };
+        for ev in track {
+            now += ev.delta.as_int() as u64;
+            match ev.kind {
+                TrackEventKind::Meta(MetaMessage::Tempo(us)) if bpm.is_none() && us.as_int() > 0 => {
+                    bpm = Some(60_000_000.0 / us.as_int() as f64);
+                }
+                TrackEventKind::Midi { channel, message } => {
+                    let ch = channel.as_int();
+                    match message {
+                        MidiMessage::NoteOn { key, vel } if vel.as_int() > 0 => {
+                            let k = (ch, key.as_int());
+                            close(&mut open, k, now, &mut notes);
+                            open.insert(k, (now, vel.as_int()));
+                        }
+                        MidiMessage::NoteOn { key, .. } | MidiMessage::NoteOff { key, .. } => {
+                            close(&mut open, (ch, key.as_int()), now, &mut notes);
+                        }
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+        }
+        let keys: Vec<(u8, u8)> = open.keys().copied().collect();
+        for k in keys {
+            close(&mut open, k, now, &mut notes);
+        }
+    }
+    notes.sort_by_key(|n| (n.start, n.pitch));
+    let end = notes.iter().map(|n| n.start + n.length).max().unwrap_or(0);
+    let length_ticks = end.div_ceil(BAR).max(1).saturating_mul(BAR).min(max_len / BAR * BAR).max(BAR);
+    Ok(Imported { notes, length_ticks, bpm, dropped })
+}
+
+/// Export tracks as a format-1 file at [`PPQ`], each clip looped (with its
+/// track's swing) to `length` ticks, or to the longest exported clip.
+/// `tracks` = None exports what playback would play (mute and solo apply).
+pub fn export(p: &Project, tracks: Option<&[String]>, length: Option<u32>) -> Result<Vec<u8>, String> {
+    let any_solo = p.meta.tracks.iter().any(|t| t.solo);
+    let chosen: Vec<_> = match tracks {
+        Some(ids) => p.meta.tracks.iter().filter(|t| ids.contains(&t.id)).collect(),
+        None => p.meta.tracks.iter().filter(|t| !t.mute && (!any_solo || t.solo)).collect(),
+    };
+    if chosen.is_empty() {
+        return Err("no tracks to export".into());
+    }
+    let longest = chosen.iter().filter_map(|t| p.clips.get(&t.clip)).map(|c| c.length_ticks).max().unwrap_or(BAR);
+    let total = length.unwrap_or(longest) as u64;
+
+    let names: Vec<Vec<u8>> = std::iter::once(p.meta.name.clone().into_bytes())
+        .chain(chosen.iter().map(|t| t.name.clone().into_bytes()))
+        .collect();
+    let mut smf = Smf::new(Header::new(Format::Parallel, Timing::Metrical(u15::new(PPQ as u16))));
+    let tempo = (60_000_000.0 / p.meta.bpm).round() as u32;
+    smf.tracks.push(vec![
+        meta(0, MetaMessage::TrackName(&names[0])),
+        meta(0, MetaMessage::Tempo(u24::new(tempo))),
+        meta(0, MetaMessage::EndOfTrack),
+    ]);
+    for (i, t) in chosen.iter().enumerate() {
+        let Some(clip) = p.clips.get(&t.clip) else { continue };
+        let ch = u4::new(t.channel.clamp(1, 16) - 1);
+        let len = clip.length_ticks.max(1) as u64;
+        // (on, off, pitch, velocity) over the whole export.
+        let mut played: Vec<(u64, u64, u8, u8)> = vec![];
+        for k in 0..total.div_ceil(len) {
+            for n in clip.notes.iter().filter(|n| !n.muted && (n.start as u64) < len) {
+                let on = k * len + swung_start(n.start, t.swing, clip.length_ticks);
+                if on < total {
+                    played.push((on, (on + swung_length(n, t.swing)).min(total), n.pitch, n.velocity));
+                }
+            }
+        }
+        played.sort_by_key(|x| (x.0, x.2));
+        // A repeated pitch cuts the previous one short, as on playback.
+        let mut last: HashMap<u8, usize> = HashMap::new();
+        for j in 0..played.len() {
+            if let Some(&prev) = last.get(&played[j].2) {
+                played[prev].1 = played[prev].1.min(played[j].0);
+            }
+            last.insert(played[j].2, j);
+        }
+        // (tick, note-offs first, message)
+        let mut evs: Vec<(u64, u8, MidiMessage)> = vec![];
+        for (on, off, pitch, vel) in played {
+            evs.push((on, 1, MidiMessage::NoteOn { key: u7::new(pitch), vel: u7::new(vel.clamp(1, 127)) }));
+            evs.push((off.max(on + 1), 0, MidiMessage::NoteOff { key: u7::new(pitch), vel: u7::new(0) }));
+        }
+        evs.sort_by_key(|e| (e.0, e.1));
+        let mut track = vec![meta(0, MetaMessage::TrackName(&names[i + 1]))];
+        let mut now = 0;
+        for (tick, _, message) in evs {
+            track.push(TrackEvent {
+                delta: u28::new((tick - now) as u32),
+                kind: TrackEventKind::Midi { channel: ch, message },
+            });
+            now = tick;
+        }
+        track.push(meta(total.saturating_sub(now) as u32, MetaMessage::EndOfTrack));
+        smf.tracks.push(track);
+    }
+    let mut out = vec![];
+    smf.write_std(&mut out).map_err(|e| e.to_string())?;
+    Ok(out)
+}
+
+fn meta<'a>(delta: u32, m: MetaMessage<'a>) -> TrackEvent<'a> {
+    TrackEvent { delta: u28::new(delta), kind: TrackEventKind::Meta(m) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn n(pitch: u8, start: u32, length: u32) -> Note {
+        Note { id: 1, pitch, start, length, velocity: 100, muted: false }
+    }
+
+    #[test]
+    fn roundtrip_loops_clip_to_longest() {
+        let mut p = Project::new("song");
+        p.meta.bpm = 92.0;
+        let clip = p.clips.get_mut("clip-1").unwrap();
+        clip.length_ticks = BAR;
+        clip.notes = vec![n(38, 0, 480), n(41, 960, 480)];
+        let mut long = clip.clone();
+        long.clip = "clip-2".into();
+        long.length_ticks = BAR * 2;
+        long.notes = vec![n(60, 0, 240)];
+        p.clips.insert("clip-2".into(), long);
+        let mut t2 = p.meta.tracks[0].clone();
+        t2.id = "track-2".into();
+        t2.clip = "clip-2".into();
+        t2.channel = 2;
+        p.meta.tracks.push(t2);
+
+        let bytes = export(&p, None, None).unwrap();
+        let im = import(&bytes, BAR * 256).unwrap();
+        assert_eq!(im.bpm.map(|b| b.round()), Some(92.0));
+        assert_eq!(im.length_ticks, BAR * 2);
+        let got: Vec<(u8, u32, u32)> = im.notes.iter().map(|n| (n.pitch, n.start, n.length)).collect();
+        assert_eq!(got, vec![(38, 0, 480), (60, 0, 240), (41, 960, 480), (38, 3840, 480), (41, 4800, 480)]);
+
+        // One track only, cut to one bar.
+        let bytes = export(&p, Some(&["track-2".into()]), Some(BAR)).unwrap();
+        assert_eq!(import(&bytes, BAR * 256).unwrap().notes.len(), 1);
+    }
+
+    #[test]
+    fn import_rescales_and_handles_overlaps() {
+        // 96 PPQ file: a quarter at 0, the same key again at beat 1 before the first ends.
+        let mut smf = Smf::new(Header::new(Format::SingleTrack, Timing::Metrical(u15::new(96))));
+        let on = |d, k| TrackEvent {
+            delta: u28::new(d),
+            kind: TrackEventKind::Midi { channel: u4::new(9), message: MidiMessage::NoteOn { key: u7::new(k), vel: u7::new(90) } },
+        };
+        let off = |d, k| TrackEvent {
+            delta: u28::new(d),
+            kind: TrackEventKind::Midi { channel: u4::new(9), message: MidiMessage::NoteOn { key: u7::new(k), vel: u7::new(0) } },
+        };
+        smf.tracks.push(vec![on(0, 36), on(96, 36), off(48, 36), on(48, 38), meta(0, MetaMessage::EndOfTrack)]);
+        let mut bytes = vec![];
+        smf.write_std(&mut bytes).unwrap();
+        let im = import(&bytes, BAR).unwrap();
+        let got: Vec<(u8, u32, u32)> = im.notes.iter().map(|n| (n.pitch, n.start, n.length)).collect();
+        // The open note 38 closes at end of track with the minimum length.
+        assert_eq!(got, vec![(36, 0, 960), (36, 960, 480), (38, 1920, 1)]);
+        assert_eq!(im.length_ticks, BAR);
+        assert!(import(b"nope", BAR).is_err());
+    }
+}

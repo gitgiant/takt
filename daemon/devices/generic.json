@@ -1,0 +1,11 @@
+{
+  "id": "generic",
+  "name": "Generic MIDI",
+  "port": "",
+  "channel": 1,
+  "noteRange": [0, 127],
+  "voices": 16,
+  "role": "Anything",
+  "patch": "none",
+  "cc": []
+}

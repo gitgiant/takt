@@ -1,0 +1,13 @@
+{
+  "id": "fm1",
+  "name": "M-VAVE FM-1 (Baud Girl FM-1+VA)",
+  "port": "FM-1",
+  "channel": 1,
+  "noteRange": [0, 127],
+  "voices": 12,
+  "role": "Chords, keys, bass, bells",
+  "patch": "dx7",
+  "firmware": "Baud Girl FM-1+VA v102",
+  "cc": [],
+  "notes": "Two units share this profile; pick each one's exact port name. CC map not yet verified against the Baud Girl MIDI guide."
+}

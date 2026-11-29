@@ -1,0 +1,14 @@
+{
+  "id": "smk37",
+  "name": "M-VAVE SMK-37 (Baud Girl SMK-37+VA)",
+  "port": "SMK-37",
+  "channel": 1,
+  "noteRange": [0, 127],
+  "voices": 12,
+  "role": "Input keyboard, third FM voice",
+  "patch": "dx7",
+  "firmware": "Baud Girl SMK-37+VA v102",
+  "input": true,
+  "cc": [],
+  "notes": "CC map not yet verified against the Baud Girl MIDI guide."
+}

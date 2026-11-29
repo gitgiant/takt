@@ -1,0 +1,32 @@
+[package]
+name = "steamtaktd"
+version = "0.1.0"
+edition = "2024"
+description = "Steamtakt daemon: MIDI, clock, project state"
+license = "MIT"
+
+[features]
+default = []
+# Build the real MIDI backend on Linux (needs ALSA headers). Always on for Windows.
+alsa = ["dep:midir"]
+
+[dependencies]
+anyhow = "1"
+axum = { version = "0.8", features = ["ws"] }
+clap = { version = "4", features = ["derive", "env"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+tower-http = { version = "0.6", features = ["fs"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+midir = { version = "0.10", optional = true }
+midly = { version = "0.5", default-features = false, features = ["std", "alloc"] }
+base64 = "0.22"
+
+[target.'cfg(windows)'.dependencies]
+midir = "0.10"
+windows-sys = { version = "0.61", features = ["Win32_Media"] }
+
+[dev-dependencies]
+tempfile = "3"

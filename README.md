@@ -1,0 +1,90 @@
+# Steamtakt
+
+MIDI composition and sequencing for external synths: a Rust daemon (`steamtaktd`) that owns MIDI, clock and project state, and an FL Studio-style piano roll in the browser. See [prd.md](prd.md).
+
+Status: **M0 spike, M1 piano roll, M2 tracks.** AI, timeline and patches are later milestones.
+
+## Run (Windows)
+
+```powershell
+# once
+cd ui; npm install; npm run build; cd ..
+# daemon + UI on http://127.0.0.1:7878
+cargo run --release -p steamtaktd -- serve --project projects\my-song
+```
+
+Open http://127.0.0.1:7878 in Chrome or Edge, pick a **Device** (fills in the port when one matches) or a **Port** and **Ch** for the track, and press Space.
+
+## Tracks and devices
+
+Each track has a device profile, an output port and channel, swing, and one looping clip. Clip lengths are independent (set **Steps** for odd lengths), so tracks run in polymeter.
+
+- **Profiles** (`daemon/devices/*.json`, compiled in): note range, voice count, role, patch capabilities. A project can add or override them with its own `devices/*.json`. The piano roll shades notes outside the range and outlines in red the notes that exceed the voice limit. **Fit to device** octave-folds the out-of-range notes and enforces the voice limit (the oldest voice is cut short; extra chord notes are dropped, keeping the lowest), as one undo step. CC maps and note ranges are placeholders until they are checked against the manuals.
+- **Input (SMK-37):** pick it under **In**. It plays through to the selected track's port and channel. Play-through is skipped when the track outputs to the input device itself. **Rec** (R) records while playing, overdubbing into the loop, and the take becomes one undo step when you stop or disarm.
+- **Swing:** 50 is straight, 66 is a triplet feel, 75 is the maximum. It is applied at playback and on export; stored notes stay on the grid.
+- **.mid:** **Import .mid** replaces the clip's notes (all tracks and channels merged, rescaled to 960 PPQ) as one undo step. **Export clip** writes the current track. **Export all** writes every track that would play, each looped to the longest clip.
+
+## Daemon commands
+
+| Command | What it does |
+| --- | --- |
+| `steamtaktd serve [--project DIR] [--bind ADDR] [--token T] [--allow-host NAME]` | Daemon + UI. Binding beyond loopback requires `--token` (or `STEAMTAKT_TOKEN`). |
+| `steamtaktd ports` | List MIDI inputs and outputs. |
+| `steamtaktd spike [--seconds 10] [--bpm 120] [--port NAME]...` | M0: quarter notes + MIDI clock to every output (or the named ones), then a scheduler-lateness report. |
+| `steamtaktd send-voice --port NAME [--channel 1] [--syx F \| --json F] [--export F]` | Send a DX7 voice (INIT VOICE by default) to the edit buffer. |
+| `steamtaktd loopback [--port loopMIDI]` | Plays 16ths into a loopMIDI port and measures arrival deviation from the grid. |
+
+Port names match by case-insensitive substring, e.g. `--port fm-1`.
+
+## Piano roll
+
+| Input | Action |
+| --- | --- |
+| Draw (P) | Click empty space to place a note (last length remembered) and drag it; drag a note to move it; drag its right edge to resize |
+| Paint (B), Select (E), Slice (C), Mute (T), Delete (D) | Tools |
+| Right-click / right-drag | Delete notes |
+| Shift-drag a note | Copy |
+| Ctrl-drag, or drag with Select | Marquee; add Alt for lasso; add Shift to extend the selection |
+| Alt while dragging | Bypass snap |
+| Ctrl+Up / Ctrl+Down | Transpose a semitone (a scale step with Lock on); add Shift for an octave |
+| Left / Right | Nudge by one grid step |
+| Ctrl+Z, Ctrl+Y | Undo, redo |
+| Ctrl+A, Esc, Delete | Select all, deselect, delete selection |
+| Ctrl+Q | Quantize the selection, or the whole clip |
+| Space | Play / stop |
+| R | Arm / disarm recording |
+| L | Scale lock: new and moved notes snap into the clip's key and scale |
+| G | Ghost notes from other tracks, looped at their own lengths |
+| Wheel / Shift+wheel / Ctrl+wheel / Alt+wheel | Scroll pitch / scroll time / zoom time / row height |
+| Velocity lane | Drag across bars to set velocity |
+
+## Develop
+
+```sh
+cargo test                     # daemon unit tests (uses a mock MIDI backend)
+cd ui && npm test              # UI logic tests
+cd ui && npm run watch         # rebuild the UI on change
+```
+
+On Linux/WSL the real MIDI backend needs ALSA headers: `sudo apt install pkg-config libasound2-dev` then `cargo build --features alsa`. Without it, the daemon runs with no ports.
+
+## Layout
+
+```
+daemon/src/
+  model.rs    project, track and clip types (clip contract from the PRD)
+  profile.rs  device profiles, octave fold and voice-limit fitting
+  engine.rs   commands, validation, undo/redo (a batch is one undo step)
+  store.rs    project folder, atomic writes
+  player.rs   clock thread: looping clips, polymeter, swing, MIDI clock, play-through, jitter stats
+  input.rs    input keyboard: play-through routing and loop recording
+  smf.rs      .mid import and export
+  midi.rs     midir (WinMM / ALSA) behind a trait, plus a mock with injectable inputs
+  dx7.rs      DX7 VCED voice <-> SysEx, single-parameter changes
+  server.rs   WebSocket protocol, Host/Origin checks, bearer token, auto-save
+daemon/devices/ built-in device profiles
+ui/src/
+  protocol.ts types and client
+  pianoroll.ts canvas editor
+  music.ts    snap, scales, note edits (unit-tested)
+```
