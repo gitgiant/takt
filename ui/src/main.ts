@@ -1,3 +1,4 @@
+import { AiPanel } from "./ai.ts";
 import { audition } from "./audition.ts";
 import { BAR, KEYS, SCALES, SNAPS, outOfRange, voiceOverflow } from "./music.ts";
 import { PianoRoll, type Tool } from "./pianoroll.ts";
@@ -7,6 +8,7 @@ import {
   type Clip,
   type Command,
   type Device,
+  type Note,
   type StateMsg,
   type Track,
   type TransportMsg,
@@ -65,6 +67,10 @@ const client = new Client({
     roll.stateChanged();
     syncFocus();
     render();
+    ai.render();
+  },
+  ai(m) {
+    ai.update(m);
   },
   transport(t) {
     transport = t;
@@ -89,7 +95,7 @@ const client = new Client({
 
 const send = (cmd: Command) => client.cmd(cmd);
 
-const roll = new PianoRoll($<HTMLCanvasElement>("roll"), {
+const roll: PianoRoll = new PianoRoll($<HTMLCanvasElement>("roll"), {
   clip,
   send,
   rev: () => state?.rev ?? 0,
@@ -117,7 +123,36 @@ const roll = new PianoRoll($<HTMLCanvasElement>("roll"), {
     const take = transport?.input?.take;
     return take && take.clip === clip()?.clip ? take.notes : null;
   },
+  candidate: (): Note[] | null => {
+    const c = clip();
+    return c ? ai.previewNotes(c.clip) : null;
+  },
 });
+
+function selectTrack(id: string) {
+  trackId = id;
+  localStorage.setItem("takt.track", trackId);
+  roll.clearSelection();
+  syncFocus();
+  render();
+  ai.render();
+}
+
+const ai: AiPanel = new AiPanel({
+  client,
+  clip,
+  track,
+  tracks: () => state?.project.tracks ?? [],
+  selection: (): number[] => [...roll.selection],
+  showClip: (c) => {
+    const t = state?.project.tracks.find((x) => x.clip === c);
+    if (t) selectTrack(t.id);
+  },
+  status: setStatus,
+  invalidate: () => roll.invalidate(),
+});
+// Selection changes alter what the panel works on.
+$("roll").addEventListener("pointerup", () => ai.render());
 
 // ---- toolbar setup ----
 
@@ -205,13 +240,7 @@ $<HTMLSelectElement>("scale").onchange = (e) => {
   const c = clip();
   if (c) send({ op: "setClip", clip: c.clip, scale: (e.target as HTMLSelectElement).value });
 };
-$<HTMLSelectElement>("track").onchange = (e) => {
-  trackId = (e.target as HTMLSelectElement).value;
-  localStorage.setItem("takt.track", trackId);
-  roll.clearSelection();
-  syncFocus();
-  render();
-};
+$<HTMLSelectElement>("track").onchange = (e) => selectTrack((e.target as HTMLSelectElement).value);
 
 function updateTrack(patch: Partial<Track>) {
   const t = track();
@@ -282,12 +311,7 @@ $("addtrack").onclick = async () => {
     swing: 50,
   };
   const ack = await send({ op: "addTrack", track: t });
-  if (ack.ok) {
-    trackId = t.id;
-    localStorage.setItem("takt.track", trackId);
-    syncFocus();
-    render();
-  }
+  if (ack.ok) selectTrack(t.id);
 };
 
 // ---- .mid files ----
@@ -438,7 +462,7 @@ function renderTransport() {
 
 window.addEventListener("keydown", (e) => {
   const target = e.target as HTMLElement;
-  if (target.tagName === "INPUT" || target.tagName === "SELECT") return;
+  if (target.tagName === "INPUT" || target.tagName === "SELECT" || target.tagName === "TEXTAREA") return;
   const ctrl = e.ctrlKey || e.metaKey;
   const k = e.key.toLowerCase();
   let handled = true;
@@ -463,6 +487,9 @@ window.addEventListener("keydown", (e) => {
   else if (!ctrl && k === "r") toggleRecord();
   else if (!ctrl && k === "l") toggle("scalelock");
   else if (!ctrl && k === "g") toggle("ghosts");
+  else if (!ctrl && k === "a" && ai.available) ai.toggle();
   else handled = false;
   if (handled) e.preventDefault();
+  // Ctrl+A, Esc and Delete change the selection the AI panel works on.
+  if (handled) ai.render();
 });

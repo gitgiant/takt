@@ -41,6 +41,10 @@
         <button id="quantize" title="Quantize selection, or all notes (Ctrl+Q)">Quantize</button>
         <button id="fit" title="Fold notes into the device's range and trim them to its voice count">Fit to device</button>
       </div>
+
+      <div class="group">
+        <button id="ai-toggle" title="AI panel (A)" hidden>AI</button>
+      </div>
     </header>
 
     <header id="trackbar">
@@ -72,7 +76,45 @@
       <span id="status"></span>
     </header>
 
-    <main><canvas id="roll"></canvas></main>
+    <main>
+      <canvas id="roll"></canvas>
+      <aside id="ai" hidden>
+        <div class="ai-head"><b>AI</b><span id="ai-model" class="dim"></span></div>
+        <label>Action <select id="ai-action"></select></label>
+        <div id="ai-hint" class="dim"></div>
+        <label id="ai-target-row" title="The track whose clip receives the new part">For track <select id="ai-target"></select></label>
+        <textarea id="ai-prompt" rows="4"></textarea>
+        <label id="ai-amount-row" title="How far variations move from the original">Amount <input id="ai-amount" type="range" min="0.05" max="1" step="0.05" /> <span id="ai-amount-v"></span></label>
+        <div id="ai-scope" class="dim"></div>
+        <fieldset>
+          <legend>Locks</legend>
+          <div class="row">
+            <label title="Every note stays in the clip's key and scale"><input id="ai-lock-scale" type="checkbox" /> Scale</label>
+            <label><input id="ai-lock-rhythm" type="checkbox" /> Rhythm</label>
+            <label><input id="ai-lock-pitch" type="checkbox" /> Pitch</label>
+          </div>
+          <label title="Bars that must not change">Bars <input id="ai-lock-bars" type="text" placeholder="e.g. 1, 3-4" /></label>
+          <div class="row"><button id="ai-lock-notes" title="Selected notes must not change">Lock selection</button><span id="ai-locked" class="dim"></span></div>
+        </fieldset>
+        <div class="row">
+          <label title="Number of candidates">Count <input id="ai-count" type="number" min="1" max="4" /></label>
+          <label><input id="ai-follow" type="checkbox" /> Follow up</label>
+        </div>
+        <div class="row">
+          <button id="ai-go" class="primary">Generate</button>
+          <button id="ai-cancel" hidden>Cancel</button>
+        </div>
+        <div id="ai-status"></div>
+        <div id="ai-cand-bar" class="row" hidden>
+          <label title="Keep only these bars of a candidate">Keep only bars <input id="ai-keep-bars" type="text" placeholder="all" /></label>
+        </div>
+        <div id="ai-cands"></div>
+        <div class="row">
+          <button id="ai-discard" title="Drop the candidates">Discard</button>
+          <button id="ai-reset" title="Drop the candidates and forget this clip's conversation">New conversation</button>
+        </div>
+      </aside>
+    </main>
     <script type="module" src="app.js"></script>
   </body>
 </html>

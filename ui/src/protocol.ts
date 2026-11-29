@@ -125,6 +125,8 @@ export interface Ack {
   // exportMid: file name and base64 bytes
   name?: string;
   data?: string;
+  // aiRequest: the clip the candidates land in
+  clip?: string;
 }
 
 export interface PortsMsg {
@@ -133,12 +135,70 @@ export interface PortsMsg {
   inputs: string[];
 }
 
-type ServerMsg = StateMsg | TransportMsg | Ack | PortsMsg | { type: "hello"; ppq: number; version: string };
+/** Mirrors daemon/src/ai.rs and server_ai.rs. */
+export type AiAction = "generate" | "vary" | "harmonize" | "continue" | "fillGaps" | "simplify" | "counter" | "revoice";
+
+export interface AiLocks {
+  scale: boolean;
+  rhythm: boolean;
+  pitch: boolean;
+  /** 1-based bar numbers. */
+  bars: number[];
+  notes: number[];
+}
+
+export interface AiRequest {
+  clip: string;
+  action: AiAction;
+  prompt: string;
+  /** 0-1, for vary. */
+  amount: number;
+  /** Note ids to work on; empty means the whole clip. */
+  selection: number[];
+  /** For counter: the track that receives the new part. */
+  targetTrack?: string;
+  locks: AiLocks;
+  count: number;
+  followUp: boolean;
+}
+
+export interface Candidate {
+  id: number;
+  name: string;
+  comment: string;
+  /** The clip's notes as they would be after keeping. */
+  notes: Note[];
+  added: number;
+  removed: number;
+}
+
+export interface AiSession {
+  status: "idle" | "running" | "error";
+  error: string | null;
+  model: string | null;
+  /** Output characters received so far while running. */
+  chars: number;
+  candidates: Candidate[];
+  action: AiAction | null;
+  turns: number;
+  audition: number | null;
+}
+
+export interface AiMsg {
+  type: "ai";
+  available: boolean;
+  models: { model: string; fastModel: string };
+  /** Keyed by clip id. */
+  sessions: Record<string, AiSession>;
+}
+
+type ServerMsg = StateMsg | TransportMsg | Ack | PortsMsg | AiMsg | { type: "hello"; ppq: number; version: string };
 
 export interface Handlers {
   state(s: StateMsg): void;
   transport(t: TransportMsg): void;
   ports(p: PortsMsg): void;
+  ai(m: AiMsg): void;
   connection(up: boolean): void;
   error(msg: string): void;
 }
@@ -182,6 +242,9 @@ export class Client {
           break;
         case "ports":
           this.h.ports(m);
+          break;
+        case "ai":
+          this.h.ai(m);
           break;
         case "ack": {
           if (!m.ok && m.error) this.h.error(m.error);
@@ -229,6 +292,25 @@ export class Client {
   }
   exportMid(tracks?: string[]): Promise<Ack> {
     return this.request({ type: "exportMid", tracks });
+  }
+
+  aiRequest(request: AiRequest): Promise<Ack> {
+    return this.request({ type: "aiRequest", request });
+  }
+  /** Keep a candidate, optionally only bars [from, to] (1-based), as one undo step. */
+  aiKeep(clip: string, candidate: number, bars?: [number, number]): Promise<Ack> {
+    return this.request({ type: "aiKeep", clip, candidate, bars: bars ?? null });
+  }
+  /** Drop the candidates; `reset` also starts a new conversation. */
+  aiDiscard(clip: string, reset = false) {
+    this.raw({ type: "aiDiscard", clip, reset });
+  }
+  aiCancel(clip: string) {
+    this.raw({ type: "aiCancel", clip });
+  }
+  /** Loop a candidate in place of the clip; null goes back to the clip. */
+  aiAudition(clip: string, candidate: number | null) {
+    this.raw({ type: "aiAudition", clip, candidate });
   }
 
   play(fromTick = 0) {

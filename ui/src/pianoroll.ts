@@ -43,6 +43,8 @@ export interface RollHost {
   scaleLock(): boolean;
   /** Notes being recorded into this clip right now. */
   take(): Note[] | null;
+  /** The previewed AI candidate: the clip as it would be after keeping. */
+  candidate(): Note[] | null;
 }
 
 const KEYS_W = 64;
@@ -72,6 +74,7 @@ const C = {
   ghost: "#8fb4d8",
   warn: "#ff6b6b",
   take: "#ff8f8f",
+  candidate: "#b59cf2",
 };
 
 type Overlay = { replace: Map<number, Note>; remove: Set<number>; add: NewNote[] };
@@ -696,6 +699,9 @@ export class PianoRoll {
     const notes = this.notes();
     const device = this.host.device();
     const over = device ? voiceOverflow(notes, device.voices) : new Set<number>();
+    const cand = this.host.candidate();
+    // While a candidate is previewed the clip's own notes step back.
+    const dim = cand ? 0.3 : 1;
     ctx.font = `${Math.min(11, this.keyH - 3)}px system-ui, sans-serif`;
     ctx.textBaseline = "middle";
     for (const n of notes) {
@@ -704,10 +710,10 @@ export class PianoRoll {
       if (x1 < KEYS_W || x0 > w || n.pitch > this.topPitch || n.pitch < bottomPitch) continue;
       const y = this.pitchToY(n.pitch);
       const sel = this.selection.has(n.id) || n.id <= -100;
-      ctx.globalAlpha = 0.55 + (n.velocity / 127) * 0.45;
+      ctx.globalAlpha = (0.55 + (n.velocity / 127) * 0.45) * dim;
       ctx.fillStyle = n.muted ? C.noteMuted : sel ? C.noteSel : C.note;
       ctx.fillRect(x0 + 0.5, y + 0.5, Math.max(2, x1 - x0 - 1), this.keyH - 1);
-      ctx.globalAlpha = 1;
+      ctx.globalAlpha = dim;
       const bad = !n.muted && (over.has(n.id) || (range != null && outOfRange(n.pitch, range)));
       ctx.strokeStyle = bad ? C.warn : C.noteBorder;
       ctx.lineWidth = bad ? 2 : 1;
@@ -717,6 +723,21 @@ export class PianoRoll {
         ctx.fillStyle = C.noteBorder;
         ctx.fillText(noteName(n.pitch), x0 + 4, y + this.keyH / 2);
       }
+      ctx.globalAlpha = 1;
+    }
+
+    // AI candidate preview.
+    for (const n of cand ?? []) {
+      const x0 = this.tickToX(n.start);
+      const x1 = this.tickToX(n.start + n.length);
+      if (n.muted || x1 < KEYS_W || x0 > w || n.pitch > this.topPitch || n.pitch < bottomPitch) continue;
+      const y = this.pitchToY(n.pitch);
+      ctx.globalAlpha = 0.35 + (n.velocity / 127) * 0.4;
+      ctx.fillStyle = C.candidate;
+      ctx.fillRect(x0 + 0.5, y + 0.5, Math.max(2, x1 - x0 - 1), this.keyH - 1);
+      ctx.globalAlpha = 1;
+      ctx.strokeStyle = C.candidate;
+      ctx.strokeRect(x0 + 0.5, y + 0.5, Math.max(2, x1 - x0 - 1), this.keyH - 1);
     }
 
     // Notes being recorded.

@@ -2,7 +2,7 @@
 
 MIDI composition and sequencing for external synths: a Rust daemon (`taktd`) that owns MIDI, clock and project state, and an FL Studio-style piano roll in the browser. See [prd.md](prd.md).
 
-Status: **M0 spike, M1 piano roll, M2 tracks.** AI, timeline and patches are later milestones.
+Status: **M0 spike, M1 piano roll, M2 tracks, M3 AI clips** (the v0.1 cut line). Timeline, song AI and patches are later milestones.
 
 ## Run (Windows)
 
@@ -23,6 +23,17 @@ Each track has a device profile, an output port and channel, swing, and one loop
 - **Input (SMK-37):** pick it under **In**. It plays through to the selected track's port and channel. Play-through is skipped when the track outputs to the input device itself. **Rec** (R) records while playing, overdubbing into the loop, and the take becomes one undo step when you stop or disarm.
 - **Swing:** 50 is straight, 66 is a triplet feel, 75 is the maximum. It is applied at playback and on export; stored notes stay on the grid.
 - **.mid:** **Import .mid** replaces the clip's notes (all tracks and channels merged, rescaled to 960 PPQ) as one undo step. **Export clip** writes the current track. **Export all** writes every track that would play, each looped to the longest clip.
+
+## AI clips
+
+Start the daemon with `ANTHROPIC_API_KEY` set (optionally `ANTHROPIC_BASE_URL`); without it the **AI** button stays hidden and everything else works. The key never reaches the browser.
+
+Open the panel with **AI** (A). Pick an action: **Write from prompt**, **Vary** (Amount sets how far), **Harmonize**, **Continue**, **Fill gaps**, **Simplify**, **Counter part** (for another track; the editor switches to it) or **Re-voice**. Rewriting actions work on the selected notes, or the whole clip when nothing is selected. Add a direction in the prompt box and press **Generate** (Ctrl+Enter).
+
+- **Locks:** Scale keeps every note in key; Rhythm changes only pitches; Pitch changes only rhythm; Bars (e.g. `1, 3-4`) and **Lock selection** protect notes.
+- **Candidates** (1-4) appear in the panel; the one you click is drawn in violet over the clip. **Loop** plays it on the hardware in place of the clip. **Keep** applies it as one undo step; fill in **Keep only bars** (e.g. `2-3`) to merge just part of it. **Discard** drops them.
+- **Follow up** continues the clip's conversation ("less busy", "higher"); **New conversation** forgets it. Conversations and a log of what was kept are in `history/<clip>.json`.
+- Writing from scratch uses the larger model; edits of existing notes use the fast one.
 
 ## Daemon commands
 
@@ -55,6 +66,7 @@ Port names match by case-insensitive substring, e.g. `--port fm-1`.
 | R | Arm / disarm recording |
 | L | Scale lock: new and moved notes snap into the clip's key and scale |
 | G | Ghost notes from other tracks, looped at their own lengths |
+| A | AI panel (when an API key is set) |
 | Wheel / Shift+wheel / Ctrl+wheel / Alt+wheel | Scroll pitch / scroll time / zoom time / row height |
 | Velocity lane | Drag across bars to set velocity |
 
@@ -82,9 +94,13 @@ daemon/src/
   midi.rs     midir (WinMM / ALSA) behind a trait, plus a mock with injectable inputs
   dx7.rs      DX7 VCED voice <-> SysEx, single-parameter changes
   server.rs   WebSocket protocol, Host/Origin checks, bearer token, auto-save
+  ai.rs       AI requests: plan, prompt, locks, candidate shaping
+  claude.rs   Claude API provider (streaming)
+  server_ai.rs per-clip AI sessions, audition, keep, history
 daemon/devices/ built-in device profiles
 ui/src/
   protocol.ts types and client
   pianoroll.ts canvas editor
+  ai.ts       AI panel: requests, candidates, keep (helpers unit-tested)
   music.ts    snap, scales, note edits (unit-tested)
 ```
