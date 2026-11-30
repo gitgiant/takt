@@ -48,6 +48,8 @@ pub enum Command {
     DeleteMarker { id: u64 },
     /// Song-mode loop region; none loops the whole song. Not an undo step.
     SetLoop { region: Option<[u32; 2]> },
+    /// Set or clear the approved song map (song AI).
+    SetSongPlan { plan: Option<SongPlan> },
     /// Several commands applied as a single undo step.
     Batch { cmds: Vec<Command> },
     Undo,
@@ -200,6 +202,16 @@ fn clip_mut<'a>(p: &'a mut Project, id: &str) -> Result<&'a mut Clip, String> {
 
 fn sort_notes(c: &mut Clip) {
     c.notes.sort_by_key(|n| (n.start, n.pitch, n.id));
+}
+
+/// Apply an edit to a project outside any engine (previews). No undo step.
+pub fn apply_to(p: &mut Project, profiles: &Profiles, cmd: Command) -> Result<Outcome, String> {
+    if matches!(cmd, Command::Undo | Command::Redo) {
+        return Err("undo and redo need an engine".into());
+    }
+    let mut out = Outcome::default();
+    apply_edit(p, profiles, cmd, &mut out)?;
+    Ok(out)
 }
 
 fn apply_edit(p: &mut Project, profiles: &Profiles, cmd: Command, out: &mut Outcome) -> Result<(), String> {
@@ -397,6 +409,12 @@ fn apply_edit(p: &mut Project, profiles: &Profiles, cmd: Command, out: &mut Outc
             }
             p.meta.loop_region = region;
         }
+        Command::SetSongPlan { plan } => {
+            if let Some(plan) = &plan {
+                check_song_plan(plan)?;
+            }
+            p.meta.song_plan = plan;
+        }
         Command::SetClockOut { ports } => p.meta.clock_out = ports,
         Command::SetInput { port } => p.meta.input = port,
         Command::FitClip { clip, device } => {
@@ -451,6 +469,24 @@ fn check_marker(m: &Marker) -> Result<(), String> {
     }
     if m.name.chars().count() > 64 {
         return Err("marker names are at most 64 characters".into());
+    }
+    Ok(())
+}
+
+pub const MAX_SECTIONS: usize = 64;
+
+pub fn check_song_plan(plan: &SongPlan) -> Result<(), String> {
+    if plan.sections.is_empty() || plan.sections.len() > MAX_SECTIONS {
+        return Err(format!("a song map has 1 to {MAX_SECTIONS} sections"));
+    }
+    if plan.sections.iter().any(|s| s.bars == 0 || s.bars > 256) {
+        return Err("sections are 1 to 256 bars".into());
+    }
+    if plan.sections.iter().map(|s| s.bars as u64).sum::<u64>() * (PPQ as u64 * 4) > MAX_SONG_TICKS as u64 {
+        return Err("the song map is longer than 1024 bars".into());
+    }
+    if plan.sections.iter().any(|s| s.name.chars().count() > 64) {
+        return Err("section names are at most 64 characters".into());
     }
     Ok(())
 }

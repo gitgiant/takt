@@ -312,6 +312,11 @@ fn supports_fallbacks(model: &str) -> bool {
 }
 
 pub fn request_body(model: &str, effort: &str, system: &str, messages: &[Value]) -> Value {
+    request_with_schema(model, effort, system, messages, output_schema())
+}
+
+/// A streamed Messages API request with structured output in `schema`.
+pub fn request_with_schema(model: &str, effort: &str, system: &str, messages: &[Value], schema: Value) -> Value {
     let mut body = json!({
         "model": model,
         "max_tokens": 64000,
@@ -320,7 +325,7 @@ pub fn request_body(model: &str, effort: &str, system: &str, messages: &[Value])
         "messages": messages,
         "output_config": {
             "effort": effort,
-            "format": {"type": "json_schema", "schema": output_schema()},
+            "format": {"type": "json_schema", "schema": schema},
         },
     });
     if supports_fallbacks(model) {
@@ -354,6 +359,11 @@ pub struct RawOutput {
 
 /// Pull the structured output out of a final message.
 pub fn parse_output(msg: &Value) -> Result<RawOutput, String> {
+    parse_json(msg)
+}
+
+/// Pull structured output of any shape out of a final message.
+pub fn parse_json<T: serde::de::DeserializeOwned>(msg: &Value) -> Result<T, String> {
     let stop = msg["stop_reason"].as_str().unwrap_or("");
     if stop == "refusal" {
         let why = msg["stop_details"]["category"].as_str().map(|c| format!(" ({c})")).unwrap_or_default();
@@ -364,9 +374,9 @@ pub fn parse_output(msg: &Value) -> Result<RawOutput, String> {
     // declined model's partial output.
     let from = content.iter().rposition(|b| b["type"] == "fallback").map(|i| i + 1).unwrap_or(0);
     let text: String = content[from..].iter().filter(|b| b["type"] == "text").filter_map(|b| b["text"].as_str()).collect();
-    match serde_json::from_str::<RawOutput>(text.trim()) {
+    match serde_json::from_str::<T>(text.trim()) {
         Ok(o) => Ok(o),
-        Err(_) if stop == "max_tokens" => Err("the model ran out of output tokens; ask for fewer candidates or a shorter clip".into()),
+        Err(_) if stop == "max_tokens" => Err("the model ran out of output tokens; ask for less at once".into()),
         Err(e) => Err(format!("unreadable model output: {e}")),
     }
 }

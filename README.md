@@ -2,7 +2,7 @@
 
 MIDI composition and sequencing for external synths: a Rust daemon (`taktd`) that owns MIDI, clock and project state, and an FL Studio-style piano roll in the browser. See [prd.md](prd.md).
 
-Status: **M0 spike, M1 piano roll, M2 tracks, M3 AI clips** (the v0.1 cut line), **M4 timeline**. Song AI and patches are later milestones.
+Status: **M0 spike, M1 piano roll, M2 tracks, M3 AI clips** (the v0.1 cut line), **M4 timeline**, **M5 song AI**. Patches are next.
 
 ## Run (Windows)
 
@@ -44,6 +44,16 @@ Open the panel with **AI** (A). Pick an action: **Write from prompt**, **Vary** 
 - **Candidates** (1-4) appear in the panel; the one you click is drawn in violet over the clip. **Loop** plays it on the hardware in place of the clip. **Keep** applies it as one undo step; fill in **Keep only bars** (e.g. `2-3`) to merge just part of it. **Discard** drops them.
 - **Follow up** continues the clip's conversation ("less busy", "higher"); **New conversation** forgets it. Conversations and a log of what was kept are in `history/<clip>.json`.
 - Writing from scratch uses the larger model; edits of existing notes use the fast one.
+
+## Song AI
+
+The **Song** tab of the AI panel arranges the whole song in stages.
+
+1. **Plan:** describe the song (optionally a rough length in bars) and press **Plan song**. The model returns a draft map: sections in order, each with bars, a description and a role for every track ("driving 8th bass", or empty / `rest` for silent). **Refine** sends a follow-up ("longer breakdown, no lead in the intro") with the map as you have it.
+2. **Edit and approve:** change names, bars, descriptions and roles, reorder, add or remove sections, then **Approve map**. The map is stored with the project and its sections become the playlist markers, as one undo step. **Make a map by hand** / **Edit map** start the editor without the model.
+3. **Write section by section:** **Write** (or **Write next section**) asks for a clip per playing track in that section, seeing the map and what other sections already play. The result shows as violet ghost placements on the playlist. **Loop** plays the section as written on the hardware (loop region and Song mode are set for you); **Keep** places the clips as one undo step; **Write again** asks once more; **Discard** drops it.
+
+Keeping a section replaces what the tracks named in it play over its bars: placements that start earlier are cut at the section start, ones that start inside are removed. Tracks not named in the section are left alone, and each track's current clip stays as it was. New clips are named after the section and track (`drop-bass`). **Scale lock** keeps written notes in the project's key. Planning and writing use the larger model; the planning conversation and a log are in `history/song.json`. Written sections waiting to be kept live in the daemon's memory, as clip candidates do.
 
 ## Daemon commands
 
@@ -110,12 +120,15 @@ daemon/src/
   ai.rs       AI requests: plan, prompt, locks, candidate shaping
   claude.rs   Claude API provider (streaming)
   server_ai.rs per-clip AI sessions, audition, keep, history
+  song.rs     song AI: section map, fill prompts, part shaping, keep commands
+  server_song.rs song AI session: plan, approve, fill, audition, keep, history
 daemon/devices/ built-in device profiles
 ui/src/
   protocol.ts types and client
   pianoroll.ts canvas editor
   ai.ts       AI panel: requests, candidates, keep (helpers unit-tested)
   playlist.ts song playlist canvas
+  song.ts     song AI tab: map editor, sections, ghosts (helpers unit-tested)
   arrange.ts  playlist logic: move, resize, duplicate, clip ids (unit-tested)
   music.ts    snap, scales, note edits (unit-tested)
 ```

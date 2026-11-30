@@ -99,7 +99,11 @@
       <section id="editor">
       <canvas id="roll"></canvas>
       <aside id="ai" hidden>
-        <div class="ai-head"><b>AI</b><span id="ai-model" class="dim"></span></div>
+        <div class="ai-head">
+          <div class="ai-tabs"><button id="ai-tab-clip" title="Write and vary the current clip">Clip</button><button id="ai-tab-song" title="Plan the song and write it section by section">Song</button></div>
+          <span id="ai-model" class="dim"></span>
+        </div>
+        <div id="ai-clip-tab" class="ai-tab">
         <label>Action <select id="ai-action"></select></label>
         <div id="ai-hint" class="dim"></div>
         <label id="ai-target-row" title="The track whose clip receives the new part">For track <select id="ai-target"></select></label>
@@ -132,6 +136,35 @@
         <div class="row">
           <button id="ai-discard" title="Drop the candidates">Discard</button>
           <button id="ai-reset" title="Drop the candidates and forget this clip's conversation">New conversation</button>
+        </div>
+        </div>
+        <div id="ai-song-tab" class="ai-tab" hidden>
+          <textarea id="song-prompt" rows="3" placeholder="Describe the song, e.g. melodic techno, long build, breakdown with only the pad, two drops"></textarea>
+          <div class="row">
+            <label title="Rough length; empty lets the model choose">Bars <input id="song-bars" type="number" min="4" max="256" placeholder="auto" /></label>
+            <label title="Change the current map instead of planning a new one"><input id="song-follow" type="checkbox" /> Refine</label>
+          </div>
+          <div class="row">
+            <button id="song-go" class="primary" title="Ctrl+Enter">Plan song</button>
+            <button id="song-cancel" hidden>Cancel</button>
+            <button id="song-edit"></button>
+          </div>
+          <div id="song-status"></div>
+          <div id="song-map-head" class="row"><b>Song map</b><span id="song-map-info" class="dim"></span></div>
+          <div id="song-comment" class="cand-comment"></div>
+          <div id="song-fill-box">
+            <textarea id="song-fill-prompt" rows="2" placeholder="Direction for writing sections (optional), e.g. acid bass, keep the hook from the intro"></textarea>
+            <div class="row">
+              <button id="song-next" class="primary" title="Write the first section that has no clips yet">Write next section</button>
+              <label title="Every note in the project's key and scale"><input id="song-scale" type="checkbox" /> Scale lock</label>
+            </div>
+          </div>
+          <div id="song-sections"></div>
+          <div id="song-map-bar" class="row">
+            <button id="song-add">Add section</button>
+            <button id="song-approve" class="primary">Approve map</button>
+            <button id="song-discard-draft">Discard draft</button>
+          </div>
         </div>
       </aside>
       </section>

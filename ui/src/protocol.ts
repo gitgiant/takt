@@ -37,6 +37,24 @@ export interface Marker {
   name: string;
 }
 
+/** Mirrors daemon/src/model.rs: the song map from song AI. */
+export interface Role {
+  track: string;
+  role: string;
+}
+
+export interface Section {
+  name: string;
+  bars: number;
+  description: string;
+  /** Tracks left out are not touched; an empty or "rest" role is silent. */
+  roles: Role[];
+}
+
+export interface SongPlan {
+  sections: Section[];
+}
+
 export interface Track {
   id: string;
   name: string;
@@ -83,6 +101,8 @@ export interface Project {
   /** Song-mode loop [start, end); absent loops the whole song. */
   loopRegion?: [number, number];
   nextItemId: number;
+  /** The approved song map. */
+  songPlan?: SongPlan;
   clips: Record<string, Clip>;
 }
 
@@ -110,6 +130,7 @@ export type Command =
   | { op: "updateMarker"; marker: Marker }
   | { op: "deleteMarker"; id: number }
   | { op: "setLoop"; region: [number, number] | null }
+  | { op: "setSongPlan"; plan: SongPlan | null }
   | { op: "batch"; cmds: Command[] }
   | { op: "undo" }
   | { op: "redo" };
@@ -226,13 +247,62 @@ export interface AiMsg {
   sessions: Record<string, AiSession>;
 }
 
-type ServerMsg = StateMsg | TransportMsg | Ack | PortsMsg | AiMsg | { type: "hello"; ppq: number; version: string };
+/** Mirrors daemon/src/song.rs and server_song.rs. */
+export interface SongPart {
+  track: string;
+  /** Clip id it gets when kept. */
+  clip: string;
+  lengthTicks: number;
+  notes: Note[];
+}
+
+export interface SectionCandidate {
+  section: number;
+  name: string;
+  comment: string;
+  parts: SongPart[];
+}
+
+export interface SongPlanRequest {
+  prompt: string;
+  bars?: number;
+  /** The map as the user has it now, to refine. */
+  current?: SongPlan;
+  followUp: boolean;
+}
+
+export interface SongFillRequest {
+  section: number;
+  prompt: string;
+  scaleLock: boolean;
+}
+
+export interface SongMsg {
+  type: "song";
+  available: boolean;
+  status: "idle" | "running" | "error";
+  kind: "plan" | "fill" | null;
+  /** Section being written. */
+  section: number | null;
+  model: string | null;
+  chars: number;
+  error: string | null;
+  /** A map from the model waiting to be edited and approved. */
+  draft: SongPlan | null;
+  comment: string;
+  candidates: SectionCandidate[];
+  audition: number | null;
+  turns: number;
+}
+
+type ServerMsg = StateMsg | TransportMsg | Ack | PortsMsg | AiMsg | SongMsg | { type: "hello"; ppq: number; version: string };
 
 export interface Handlers {
   state(s: StateMsg): void;
   transport(t: TransportMsg): void;
   ports(p: PortsMsg): void;
   ai(m: AiMsg): void;
+  song(m: SongMsg): void;
   connection(up: boolean): void;
   error(msg: string): void;
 }
@@ -279,6 +349,9 @@ export class Client {
           break;
         case "ai":
           this.h.ai(m);
+          break;
+        case "song":
+          this.h.song(m);
           break;
         case "ack": {
           if (!m.ok && m.error) this.h.error(m.error);
@@ -346,6 +419,30 @@ export class Client {
   /** Loop a candidate in place of the clip; null goes back to the clip. */
   aiAudition(clip: string, candidate: number | null) {
     this.raw({ type: "aiAudition", clip, candidate });
+  }
+
+  songPlan(request: SongPlanRequest): Promise<Ack> {
+    return this.request({ type: "songPlan", request });
+  }
+  /** Store the map and make its sections the markers (one undo step). */
+  songApprove(plan: SongPlan): Promise<Ack> {
+    return this.request({ type: "songApprove", plan });
+  }
+  songFill(request: SongFillRequest): Promise<Ack> {
+    return this.request({ type: "songFill", request });
+  }
+  songKeep(section: number): Promise<Ack> {
+    return this.request({ type: "songKeep", section });
+  }
+  /** Drop a written section, or with null the draft map. */
+  songDiscard(section: number | null) {
+    this.raw({ type: "songDiscard", section });
+  }
+  songAudition(section: number | null) {
+    this.raw({ type: "songAudition", section });
+  }
+  songCancel() {
+    this.raw({ type: "songCancel" });
   }
 
   play(fromTick = 0, song = false) {

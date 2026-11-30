@@ -8,7 +8,7 @@ use crate::input::Input;
 use crate::midi::MidiBackend;
 use crate::model::{Note, PPQ};
 use crate::player::{Player, Snapshot};
-use crate::{profile, smf, store};
+use crate::{profile, smf, song, store};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
 use axum::{
@@ -56,6 +56,8 @@ pub struct App {
     pub(crate) sessions: Mutex<HashMap<String, crate::server_ai::Session>>,
     /// (clip, notes) played in place of the clip while auditioning a candidate.
     pub(crate) audition: Mutex<Option<(String, Vec<Note>)>>,
+    /// Song AI: the map draft, written sections and the planning conversation.
+    pub(crate) song: Mutex<crate::server_song::SongSession>,
 }
 
 #[derive(Deserialize)]
@@ -85,6 +87,19 @@ enum ClientMsg {
     AiCancel { clip: String },
     /// Loop a candidate in place of the clip; null candidate stops.
     AiAudition { clip: String, candidate: Option<u32> },
+    /// Ask for a song map (see `song` broadcasts for the draft).
+    SongPlan { req_id: Option<u64>, request: song::PlanRequest },
+    /// Store a map and make its sections the markers, as one undo step.
+    SongApprove { req_id: Option<u64>, plan: crate::model::SongPlan },
+    /// Write one section of the approved map.
+    SongFill { req_id: Option<u64>, request: song::FillRequest },
+    /// Keep a written section as one undo step.
+    SongKeep { req_id: Option<u64>, section: usize },
+    /// Drop a written section, or with no section the draft map.
+    SongDiscard { section: Option<usize> },
+    /// Loop a written section in place of the song there; null stops.
+    SongAudition { section: Option<usize> },
+    SongCancel,
 }
 
 const MAX_CLIP_TICKS: u32 = PPQ * 4 * 256;
@@ -117,9 +132,21 @@ impl App {
         .to_string()
     }
 
-    /// What the player should play: the project, with an auditioned candidate swapped in.
-    pub(crate) fn snapshot(&self, p: &crate::model::Project) -> Snapshot {
+    /// What the player should play: the project, with an auditioned candidate
+    /// swapped in (a clip candidate, and a written song section).
+    pub(crate) fn snapshot(&self, e: &Engine) -> Snapshot {
+        let p = &e.project;
         let mut snap = Snapshot::from_project(p);
+        if let Some(c) = self.song.lock().unwrap().auditioned() {
+            match song::preview(p, &e.profiles, c) {
+                Ok(q) => {
+                    let s = Snapshot::from_project(&q);
+                    snap.song = s.song;
+                    snap.song_end = s.song_end;
+                }
+                Err(err) => tracing::debug!("no song preview: {err}"),
+            }
+        }
         if let Some((clip, notes)) = self.audition.lock().unwrap().as_ref() {
             for t in &mut snap.tracks {
                 if &t.clip.clip == clip {
@@ -146,7 +173,7 @@ impl App {
             let before = e.project.meta.input.clone();
             let r = e.apply(cmd);
             if r.is_ok() {
-                self.player.update(self.snapshot(&e.project));
+                self.player.update(self.snapshot(&e));
                 self.input.refresh(&e.project);
             }
             let input = &e.project.meta.input;
@@ -165,6 +192,13 @@ impl App {
         match r {
             // `rev` lets the client drop its optimistic overlay once it has this state.
             Ok((out, rev)) => json!({"type":"ack","reqId":req_id,"ok":true,"ids":out.ids,"rev":rev}).to_string(),
+            Err(err) => json!({"type":"ack","reqId":req_id,"ok":false,"error":err}).to_string(),
+        }
+    }
+
+    fn ack_unit(req_id: Option<u64>, r: Result<(), String>) -> String {
+        match r {
+            Ok(()) => json!({"type":"ack","reqId":req_id,"ok":true}).to_string(),
             Err(err) => json!({"type":"ack","reqId":req_id,"ok":false,"error":err}).to_string(),
         }
     }
@@ -255,6 +289,22 @@ impl App {
             ClientMsg::AiAudition { clip, candidate } => {
                 self.set_audition(&clip, candidate);
                 self.broadcast(self.ai_msg());
+                None
+            }
+            ClientMsg::SongPlan { req_id, request } => Some(Self::ack_unit(req_id, self.start_song_plan(request))),
+            ClientMsg::SongFill { req_id, request } => Some(Self::ack_unit(req_id, self.start_song_fill(request))),
+            ClientMsg::SongApprove { req_id, plan } => Some(Self::ack(req_id, self.approve_song(plan))),
+            ClientMsg::SongKeep { req_id, section } => Some(Self::ack(req_id, self.keep_song(section))),
+            ClientMsg::SongDiscard { section } => {
+                self.discard_song(section);
+                None
+            }
+            ClientMsg::SongAudition { section } => {
+                self.audition_song(section);
+                None
+            }
+            ClientMsg::SongCancel => {
+                self.cancel_song();
                 None
             }
             ClientMsg::ExportMid { req_id, tracks, bars, song } => {
@@ -361,7 +411,7 @@ async fn client(mut socket: WebSocket, app: Arc<App>, peer: SocketAddr) {
     tracing::info!("client connected: {peer}");
     let mut rx = app.tx.subscribe();
     let hello = json!({"type":"hello","ppq":crate::model::PPQ,"version":env!("CARGO_PKG_VERSION")}).to_string();
-    for m in [hello, app.state_msg(), app.transport_msg(), app.ai_msg()] {
+    for m in [hello, app.state_msg(), app.transport_msg(), app.ai_msg(), app.song_msg()] {
         if socket.send(Message::Text(m.into())).await.is_err() {
             return;
         }
@@ -437,6 +487,7 @@ pub async fn serve(cfg: Config, backend: Arc<dyn MidiBackend>) -> anyhow::Result
         ai_cfg: cfg.ai,
         sessions: Mutex::default(),
         audition: Mutex::new(None),
+        song: Mutex::default(),
     });
 
     // Auto-save shortly after edits.
@@ -527,6 +578,7 @@ mod tests {
             ai_cfg: ai::Config::default(),
             sessions: Mutex::default(),
             audition: Mutex::new(None),
+            song: Mutex::default(),
         }
     }
 
@@ -668,6 +720,77 @@ mod tests {
         let off = Arc::new(app(None));
         let req: AiRequest = serde_json::from_value(json!({"clip": "clip-1", "action": "vary"})).unwrap();
         assert!(off.start_ai(req).unwrap_err().contains("ANTHROPIC_API_KEY"));
+    }
+
+    fn text_reply(text: &str) -> Value {
+        json!({"model": "claude-opus-5-5", "stop_reason": "end_turn", "usage": {"output_tokens": 5},
+               "content": [{"type": "text", "text": text}]})
+    }
+
+    async fn settle_song(a: &Arc<App>) {
+        for _ in 0..100 {
+            if !a.song_msg().contains(r#""status":"running""#) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("song AI request never finished");
+    }
+
+    #[tokio::test]
+    async fn song_plan_approve_fill_audition_keep() {
+        let dir = tempfile::tempdir().unwrap();
+        let plan = r#"{"comment":"short","sections":[
+            {"name":"Intro","bars":4,"description":"sparse","roles":[{"track":"track-1","role":"rest"}]},
+            {"name":"Drop","bars":8,"description":"full","roles":[{"track":"track-1","role":"lead"}]}]}"#;
+        let fill = r#"{"comment":"hook","parts":[{"track":"track-1","bars":2,"notes":[{"pitch":72,"start":0,"length":480,"velocity":100}]}]}"#;
+        // Replies pop from the end.
+        let mock = Arc::new(MockAi { replies: Mutex::new(vec![text_reply(fill), text_reply(plan)]), bodies: Mutex::new(vec![]) });
+        let mut base = app(None);
+        base.dir = dir.path().to_path_buf();
+        base.ai = Some(mock.clone());
+        let a = Arc::new(base);
+
+        let req: song::PlanRequest = serde_json::from_value(json!({"prompt": "techno, 12 bars"})).unwrap();
+        a.start_song_plan(req).unwrap();
+        settle_song(&a).await;
+        let msg: Value = serde_json::from_str(&a.song_msg()).unwrap();
+        assert_eq!(msg["draft"]["sections"][1]["name"], "Drop", "{msg}");
+        assert_eq!(mock.bodies.lock().unwrap()[0]["output_config"]["format"]["schema"]["required"][1], "sections");
+
+        let draft: crate::model::SongPlan = serde_json::from_value(msg["draft"].clone()).unwrap();
+        a.approve_song(draft).unwrap();
+        {
+            let e = a.engine.lock().unwrap();
+            assert_eq!(e.project.meta.markers.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(), vec!["Intro", "Drop"]);
+        }
+        assert!(a.song_msg().contains(r#""draft":null"#));
+
+        // The intro rests: nothing to write there.
+        let fill_req = |i: usize| serde_json::from_value::<song::FillRequest>(json!({"section": i})).unwrap();
+        assert!(a.start_song_fill(fill_req(0)).unwrap_err().contains("no track plays"));
+        a.start_song_fill(fill_req(1)).unwrap();
+        settle_song(&a).await;
+        let msg: Value = serde_json::from_str(&a.song_msg()).unwrap();
+        assert_eq!(msg["candidates"][0]["parts"][0]["clip"], "drop-track-1", "{msg}");
+
+        // Auditioning plays the written section in the song without changing the project.
+        a.audition_song(Some(1));
+        {
+            let e = a.engine.lock().unwrap();
+            let snap = a.snapshot(&e);
+            assert_eq!(snap.song_end, (PPQ * 4 * 12) as u64);
+            assert!(!e.project.clips.contains_key("drop-track-1"));
+        }
+        a.keep_song(1).unwrap();
+        assert!(a.song.lock().unwrap().audition.is_none());
+        let placed = |a: &App| a.engine.lock().unwrap().project.meta.placements.iter().map(|x| x.clip.clone()).collect::<Vec<_>>();
+        // Only the drop's bars change; clip-1 still plays the intro.
+        assert_eq!(placed(&a), vec!["clip-1", "drop-track-1"]);
+        a.apply(Command::Undo).unwrap();
+        assert_eq!(placed(&a), vec!["clip-1"], "keeping is one undo step");
+        let hist: Value = serde_json::from_slice(&std::fs::read(dir.path().join("history/song.json")).unwrap()).unwrap();
+        assert!(hist["log"].as_array().unwrap().iter().any(|e| e["event"] == "kept"));
     }
 
     #[tokio::test]

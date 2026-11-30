@@ -94,6 +94,56 @@ pub struct Marker {
     pub name: String,
 }
 
+/// One part of the song map: a named stretch of bars and what each track does.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Section {
+    pub name: String,
+    pub bars: u32,
+    #[serde(default)]
+    pub description: String,
+    /// What each track plays here. Tracks left out are not touched by a fill;
+    /// a silent role ("rest") clears the track for the section.
+    #[serde(default)]
+    pub roles: Vec<Role>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Role {
+    pub track: String,
+    pub role: String,
+}
+
+impl Role {
+    pub fn silent(&self) -> bool {
+        let r = self.role.trim().to_ascii_lowercase();
+        r.is_empty() || ["rest", "silent", "tacet", "none", "off", "-"].contains(&r.as_str())
+    }
+}
+
+/// The approved song map. Sections run back to back from tick 0.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SongPlan {
+    pub sections: Vec<Section>,
+}
+
+impl SongPlan {
+    /// `[start, end)` in ticks of each section.
+    pub fn ranges(&self) -> Vec<(u32, u32)> {
+        let mut t = 0;
+        self.sections
+            .iter()
+            .map(|s| {
+                let a = t;
+                t += s.bars * PPQ * 4;
+                (a, t)
+            })
+            .collect()
+    }
+}
+
 /// Longest song: 1024 bars.
 pub const MAX_SONG_TICKS: u32 = PPQ * 4 * 1024;
 
@@ -129,6 +179,9 @@ pub struct ProjectMeta {
     /// Ids for placements and markers.
     #[serde(default = "one")]
     pub next_item_id: u64,
+    /// The song map from song AI, once approved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub song_plan: Option<SongPlan>,
 }
 
 fn one() -> u64 {
@@ -198,6 +251,7 @@ impl Project {
                 markers: vec![],
                 loop_region: None,
                 next_item_id: 2,
+                song_plan: None,
             },
             clips,
         }

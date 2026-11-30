@@ -265,7 +265,7 @@ impl App {
             }
         }
         let e = self.engine.lock().unwrap();
-        self.player.update(self.snapshot(&e.project));
+        self.player.update(self.snapshot(&e));
     }
 
     /// Keep a candidate (optionally only bars `a..=b`) as one undo step.

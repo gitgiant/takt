@@ -6,7 +6,7 @@
 
 import { MAX_SONG, duplicateAfter, floorTick, inRect, movePlacements, resizePlacements, snapTick, songEnd } from "./arrange.ts";
 import { BAR } from "./music.ts";
-import { PPQ, type Ack, type Command, type Marker, type Placement, type Project, type Track } from "./protocol.ts";
+import { PPQ, type Ack, type Clip, type Command, type Marker, type Placement, type Project, type Track } from "./protocol.ts";
 
 export interface PlaylistHost {
   project(): Project | null;
@@ -27,6 +27,8 @@ export interface PlaylistHost {
   status(text: string, error?: boolean): void;
   /** The playlist was clicked: keyboard shortcuts go to it. */
   activate(): void;
+  /** Written song sections not kept yet, drawn as ghosts over the lanes. */
+  ghosts?(): { placements: Placement[]; clips: Record<string, Clip> } | null;
 }
 
 const HEAD_W = 132;
@@ -142,6 +144,15 @@ export class Playlist {
     this.dirty = true;
   }
   /** Bring a song position into view (e.g. while playing). */
+  /** Scroll so `tick` is near the left edge, if it is off screen. */
+  reveal(tick: number) {
+    const x = this.tickToX(tick);
+    if (x < HEAD_W || x > this.w - 80) {
+      this.scrollX = Math.max(0, tick - BAR);
+      this.dirty = true;
+    }
+  }
+
   follow(tick: number) {
     const x = this.tickToX(tick);
     if (x > this.w - 20 || x < HEAD_W) {
@@ -524,6 +535,8 @@ export class Playlist {
     ctx.globalAlpha = 1;
 
     for (const pl of this.placements()) this.drawPlacement(p, pl, tracks);
+    const g = this.host.ghosts?.();
+    if (g) for (const pl of g.placements) this.drawPlacement(p, pl, tracks, g.clips[pl.clip]);
 
     const d = this.drag;
     if (d?.kind === "marquee") {
@@ -571,7 +584,8 @@ export class Playlist {
     }
   }
 
-  private drawPlacement(p: Project, pl: Placement, tracks: Track[]) {
+  /** With `ghostClip`, a written song section not kept yet (violet, over what is there). */
+  private drawPlacement(p: Project, pl: Placement, tracks: Track[], ghostClip?: Clip) {
     const { ctx, w } = this;
     const lane = tracks.findIndex((t) => t.id === pl.track);
     if (lane < 0) return;
@@ -580,18 +594,26 @@ export class Playlist {
     const x0 = this.tickToX(pl.start);
     const x1 = this.tickToX(pl.start + pl.length);
     if (x1 < HEAD_W || x0 > w || y + hgt < RULER_H || y > this.h) return;
-    const hue = HUES[lane % HUES.length];
-    const sel = this.selection.has(pl.id) || pl.id <= -100;
-    const ghost = pl.id < 0;
+    const song = !!ghostClip;
+    const hue = song ? 260 : HUES[lane % HUES.length];
+    const sel = !song && (this.selection.has(pl.id) || pl.id <= -100);
+    const ghost = !song && pl.id < 0;
+    if (song) {
+      // Hide what the section would replace.
+      ctx.fillStyle = C.bg;
+      ctx.fillRect(x0, y - 2, x1 - x0, this.laneH - 1);
+    }
     ctx.globalAlpha = ghost ? 0.6 : 1;
     ctx.fillStyle = `hsl(${hue} 30% ${sel ? 30 : 22}%)`;
     ctx.fillRect(x0 + 0.5, y, Math.max(2, x1 - x0 - 1), hgt);
     ctx.strokeStyle = sel ? C.accent : `hsl(${hue} 45% 45%)`;
     ctx.lineWidth = sel ? 2 : 1;
+    if (song) ctx.setLineDash([4, 3]);
     ctx.strokeRect(x0 + 0.5, y + 0.5, Math.max(2, x1 - x0 - 1), hgt - 1);
+    ctx.setLineDash([]);
     ctx.lineWidth = 1;
 
-    const clip = p.clips[pl.clip];
+    const clip = ghostClip ?? p.clips[pl.clip];
     if (clip && clip.lengthTicks > 0) {
       // Loop seams.
       ctx.fillStyle = `hsl(${hue} 45% 45%)`;

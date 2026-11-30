@@ -1,4 +1,5 @@
 import { AiPanel } from "./ai.ts";
+import { SongPanel } from "./song.ts";
 import { PL_SNAPS, clipPlayhead, nextClipId, sanitizeId } from "./arrange.ts";
 import { audition } from "./audition.ts";
 import { BAR, KEYS, SCALES, SNAPS, outOfRange, voiceOverflow } from "./music.ts";
@@ -76,9 +77,13 @@ const client = new Client({
     syncFocus();
     render();
     ai.render();
+    songPanel.render();
   },
   ai(m) {
     ai.update(m);
+  },
+  song(m) {
+    songPanel.update(m);
   },
   transport(t) {
     transport = t;
@@ -201,7 +206,38 @@ const playlist: Playlist = new Playlist($<HTMLCanvasElement>("playlist"), {
   setPlayFrom,
   status: setStatus,
   activate: () => (pane = "playlist"),
+  ghosts: () => songPanel.ghosts(),
 });
+
+const songPanel: SongPanel = new SongPanel({
+  client,
+  project: () => state?.project ?? null,
+  status: setStatus,
+  loopSection: (a, b) => {
+    send({ op: "setLoop", region: [a, b] });
+    setPlayFrom(a);
+    if (!songMode) setMode(true);
+    client.play(a, true);
+  },
+  reveal: (tick) => {
+    if ($("playlist-pane").hidden) togglePlaylist();
+    playlist.reveal(tick);
+  },
+  invalidate: () => playlist.invalidate(),
+});
+
+// AI panel tabs: the current clip, or the song.
+function setAiTab(tab: "clip" | "song") {
+  localStorage.setItem("takt.ai-tab", tab);
+  $("ai-clip-tab").hidden = tab !== "clip";
+  $("ai-song-tab").hidden = tab !== "song";
+  $("ai-tab-clip").classList.toggle("on", tab === "clip");
+  $("ai-tab-song").classList.toggle("on", tab === "song");
+  if (tab === "song") songPanel.render();
+}
+$("ai-tab-clip").onclick = () => setAiTab("clip");
+$("ai-tab-song").onclick = () => setAiTab("song");
+setAiTab(localStorage.getItem("takt.ai-tab") === "song" ? "song" : "clip");
 
 // ---- playlist pane ----
 
