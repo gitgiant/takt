@@ -62,7 +62,7 @@ pub fn discover() -> Result<Tailnet> {
     parse_status(&String::from_utf8_lossy(&out.stdout))
 }
 
-fn config_dir() -> Option<PathBuf> {
+pub(crate) fn config_dir() -> Option<PathBuf> {
     std::env::var_os("APPDATA")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from))

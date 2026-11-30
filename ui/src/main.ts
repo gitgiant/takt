@@ -1,4 +1,5 @@
 import { AiPanel } from "./ai.ts";
+import { LoginPanel } from "./login.ts";
 import { SongPanel } from "./song.ts";
 import { PatchPanel } from "./patch.ts";
 import { PL_SNAPS, clipPlayhead, nextClipId, sanitizeId } from "./arrange.ts";
@@ -86,6 +87,7 @@ const client = new Client({
   },
   ai(m) {
     ai.update(m);
+    login.update(m);
   },
   song(m) {
     songPanel.update(m);
@@ -183,6 +185,7 @@ const ai: AiPanel = new AiPanel({
   status: setStatus,
   invalidate: () => roll.invalidate(),
 });
+const login = new LoginPanel(client, setStatus);
 // Selection changes alter what the panel works on.
 $("roll").addEventListener("pointerup", () => ai.render());
 $("roll").addEventListener("pointerdown", () => (pane = "roll"));
@@ -822,6 +825,7 @@ $("roll").addEventListener("pointerup", renderGen);
 window.addEventListener("keydown", (e) => {
   const target = e.target as HTMLElement;
   if (target.tagName === "INPUT" || target.tagName === "SELECT" || target.tagName === "TEXTAREA") return;
+  if (document.querySelector("dialog[open]")) return;
   const ctrl = e.ctrlKey || e.metaKey;
   const k = e.key.toLowerCase();
   let handled = true;

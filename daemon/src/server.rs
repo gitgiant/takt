@@ -55,7 +55,10 @@ pub struct App {
     token: Option<String>,
     allow_hosts: Vec<String>,
     /// None when no API key is configured: the app works, AI panels hide.
-    pub(crate) ai: Option<Arc<dyn Provider>>,
+    /// Swapped at runtime by logging in or out.
+    pub(crate) ai: std::sync::RwLock<Option<Arc<dyn Provider>>>,
+    /// Where the current key came from.
+    pub(crate) ai_login: Mutex<Login>,
     pub(crate) ai_cfg: ai::Config,
     pub(crate) sessions: Mutex<HashMap<String, crate::server_ai::Session>>,
     /// (clip, notes) played in place of the clip while auditioning a candidate.
@@ -78,6 +81,10 @@ enum ClientMsg {
     Stop,
     Save { req_id: Option<u64> },
     Ports,
+    /// Check an API key, save it to the config folder and turn AI on.
+    AiLogin { req_id: Option<u64>, key: String },
+    /// Forget the saved key and turn AI off.
+    AiLogout { req_id: Option<u64> },
     /// The track this client is editing; the input keyboard plays and records into it.
     Focus { track: Option<String> },
     /// Arm or disarm recording. Disarming commits the take.
@@ -388,6 +395,8 @@ impl App {
                 let r = self.save_now().await;
                 Some(json!({"type":"ack","reqId":req_id,"ok":r.is_ok(),"error":r.err().map(|e| e.to_string())}).to_string())
             }
+            ClientMsg::AiLogin { req_id, key } => Some(Self::ack_unit(req_id, self.login(&key).await)),
+            ClientMsg::AiLogout { req_id } => Some(Self::ack_unit(req_id, self.logout())),
             ClientMsg::Ports => {
                 let b = self.backend.clone();
                 let (outputs, inputs) = tokio::task::spawn_blocking(move || (b.output_names(), b.input_names()))
@@ -488,6 +497,63 @@ impl App {
     fn full_sync(&self) -> Vec<String> {
         vec![self.state_msg(), self.transport_msg(), self.ai_msg(), self.song_msg(), self.patch_msg()]
     }
+
+    /// The current AI provider, if any (requests in flight keep the one they started with).
+    pub(crate) fn provider(&self) -> Option<Arc<dyn Provider>> {
+        self.ai.read().unwrap().clone()
+    }
+
+    fn set_provider(&self, p: Option<Arc<dyn Provider>>, login: Login) {
+        *self.ai.write().unwrap() = p;
+        *self.ai_login.lock().unwrap() = login;
+        self.broadcast(self.ai_msg());
+        self.broadcast(self.song_msg());
+        self.broadcast(self.patch_msg());
+    }
+
+    /// Log in with a Claude Platform API key: check it, save it, turn AI on.
+    pub(crate) async fn login(&self, key: &str) -> Result<(), String> {
+        if *self.ai_login.lock().unwrap() == Login::Env {
+            return Err("this daemon uses ANTHROPIC_API_KEY; unset it and restart to log in here".into());
+        }
+        let c = crate::claude::Claude::with_key(key).ok_or("paste an API key")?;
+        c.check().await?;
+        crate::claude::save_key(key).map_err(|e| format!("could not save the key: {e}"))?;
+        self.set_provider(Some(Arc::new(c)), Login::Saved);
+        tracing::info!("logged in to Claude; AI on");
+        Ok(())
+    }
+
+    /// Forget the saved key and turn AI off.
+    pub(crate) fn logout(&self) -> Result<(), String> {
+        if *self.ai_login.lock().unwrap() == Login::Env {
+            return Err("this daemon uses ANTHROPIC_API_KEY; unset it and restart to log out".into());
+        }
+        crate::claude::remove_saved_key().map_err(|e| format!("could not remove the saved key: {e}"))?;
+        self.set_provider(None, Login::None);
+        tracing::info!("logged out of Claude; AI off");
+        Ok(())
+    }
+}
+
+/// Where the API key came from.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Login {
+    None,
+    /// `ANTHROPIC_API_KEY`: fixed for the life of the daemon.
+    Env,
+    /// Saved by logging in from the UI.
+    Saved,
+}
+
+impl Login {
+    pub(crate) fn as_str(self) -> Option<&'static str> {
+        match self {
+            Login::None => None,
+            Login::Env => Some("env"),
+            Login::Saved => Some("saved"),
+        }
+    }
 }
 
 /// Counts a client for as long as it is connected.
@@ -584,10 +650,17 @@ pub async fn serve(cfg: Config, backend: Arc<dyn MidiBackend>) -> anyhow::Result
     input.refresh(&project);
     input.open(backend.as_ref(), &project.meta.input);
     let (tx, _) = broadcast::channel(256);
-    let provider: Option<Arc<dyn Provider>> = crate::claude::Claude::from_env().map(|c| Arc::new(c) as Arc<dyn Provider>);
+    // The environment wins over a key saved by logging in.
+    let (provider, login) = match crate::claude::Claude::from_env() {
+        Some(c) => (Some(Arc::new(c) as Arc<dyn Provider>), Login::Env),
+        None => match crate::claude::load_saved_key().and_then(|k| crate::claude::Claude::with_key(&k)) {
+            Some(c) => (Some(Arc::new(c) as Arc<dyn Provider>), Login::Saved),
+            None => (None, Login::None),
+        },
+    };
     match &provider {
-        Some(_) => tracing::info!("AI on: {} (writing), {} (variations)", cfg.ai.model, cfg.ai.fast_model),
-        None => tracing::info!("AI off: set ANTHROPIC_API_KEY to enable it"),
+        Some(_) => tracing::info!("AI on ({}): {} (writing), {} (variations)", login.as_str().unwrap_or(""), cfg.ai.model, cfg.ai.fast_model),
+        None => tracing::info!("AI off: log in to Claude in the UI, or set ANTHROPIC_API_KEY"),
     }
     let app = Arc::new(App {
         engine: Mutex::new(Engine::with_profiles(project, profiles)),
@@ -598,7 +671,8 @@ pub async fn serve(cfg: Config, backend: Arc<dyn MidiBackend>) -> anyhow::Result
         dir: cfg.project_dir.clone(),
         token: cfg.token,
         allow_hosts: cfg.allow_hosts,
-        ai: provider,
+        ai: std::sync::RwLock::new(provider),
+        ai_login: Mutex::new(login),
         ai_cfg: cfg.ai,
         sessions: Mutex::default(),
         audition: Mutex::new(None),
@@ -713,7 +787,8 @@ mod tests {
             dir: PathBuf::new(),
             token: token.map(String::from),
             allow_hosts: vec!["old.tail1234.ts.net".into()],
-            ai: None,
+            ai: std::sync::RwLock::new(None),
+            ai_login: Mutex::new(Login::None),
             ai_cfg: ai::Config::default(),
             sessions: Mutex::default(),
             audition: Mutex::new(None),
@@ -813,7 +888,7 @@ mod tests {
         });
         let mut base = app(None);
         base.dir = dir.path().to_path_buf();
-        base.ai = Some(mock.clone());
+        base.ai = std::sync::RwLock::new(Some(mock.clone()));
         let a = Arc::new(base);
         let note = Note { id: 0, pitch: 60, start: 0, length: 240, velocity: 100, muted: false, chance: 100 };
         a.apply(Command::AddNotes { clip: "clip-1".into(), notes: vec![note] }).unwrap();
@@ -862,6 +937,20 @@ mod tests {
         let off = Arc::new(app(None));
         let req: AiRequest = serde_json::from_value(json!({"clip": "clip-1", "action": "vary"})).unwrap();
         assert!(off.start_ai(req).unwrap_err().contains("ANTHROPIC_API_KEY"));
+        let msg: Value = serde_json::from_str(&off.ai_msg()).unwrap();
+        assert_eq!((msg["available"].clone(), msg["login"].clone()), (json!(false), Value::Null));
+    }
+
+    #[tokio::test]
+    async fn env_key_is_not_replaced_or_removed_from_the_ui() {
+        let a = app(None);
+        *a.ai.write().unwrap() = Some(Arc::new(MockAi { replies: Mutex::new(vec![]), bodies: Mutex::new(vec![]) }));
+        *a.ai_login.lock().unwrap() = Login::Env;
+        assert!(a.login("sk-ant-other").await.unwrap_err().contains("ANTHROPIC_API_KEY"));
+        assert!(a.logout().unwrap_err().contains("ANTHROPIC_API_KEY"));
+        assert!(a.provider().is_some());
+        let msg: Value = serde_json::from_str(&a.ai_msg()).unwrap();
+        assert_eq!(msg["login"], "env");
     }
 
     fn text_reply(text: &str) -> Value {
@@ -890,7 +979,7 @@ mod tests {
         let mock = Arc::new(MockAi { replies: Mutex::new(vec![text_reply(fill), text_reply(plan)]), bodies: Mutex::new(vec![]) });
         let mut base = app(None);
         base.dir = dir.path().to_path_buf();
-        base.ai = Some(mock.clone());
+        base.ai = std::sync::RwLock::new(Some(mock.clone()));
         let a = Arc::new(base);
 
         let req: song::PlanRequest = serde_json::from_value(json!({"prompt": "techno, 12 bars"})).unwrap();
@@ -944,7 +1033,7 @@ mod tests {
         let mut base = app_on(mock, None);
         let voice_json = serde_json::to_string(&patch::to_ai(&Voice { name: "GLASS".into(), algorithm: 4, ..Voice::init() })).unwrap();
         let text = format!(r#"{{"candidates":[{{"comment":"bell","voice":{voice_json}}}]}}"#);
-        base.ai = Some(Arc::new(MockAi { replies: Mutex::new(vec![text_reply(&text)]), bodies: Mutex::new(vec![]) }));
+        base.ai = std::sync::RwLock::new(Some(Arc::new(MockAi { replies: Mutex::new(vec![text_reply(&text)]), bodies: Mutex::new(vec![]) })));
         let a = Arc::new(base);
         let dumps = || -> Vec<Vec<u8>> {
             std::thread::sleep(Duration::from_millis(50));

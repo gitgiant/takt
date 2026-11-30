@@ -36,7 +36,7 @@ Each track has a device profile, an output port and channel, swing, and one loop
 
 ## AI clips
 
-Start the daemon with `ANTHROPIC_API_KEY` set (optionally `ANTHROPIC_BASE_URL`); without it the **AI** button stays hidden and everything else works. The key never reaches the browser.
+Press **Log in to Claude** in the toolbar and paste a Claude Platform API key ([create one](https://platform.claude.com/settings/keys)). The daemon checks it, saves it in your config folder (`%APPDATA%	aktnthropic_key`, or `~/.config/takt/anthropic_key`), never in the project, and turns AI on for every client; **Log out** in the AI panel deletes it. Alternatively start the daemon with `ANTHROPIC_API_KEY` set (optionally `ANTHROPIC_BASE_URL`); that key wins over a saved one and cannot be changed from the UI. Without a key the **AI** button stays hidden and everything else works. The key never reaches the browser.
 
 Open the panel with **AI** (A). Pick an action: **Write from prompt**, **Vary** (Amount sets how far), **Harmonize**, **Continue**, **Fill gaps**, **Simplify**, **Counter part** (for another track; the editor switches to it) or **Re-voice**. Rewriting actions work on the selected notes, or the whole clip when nothing is selected. Add a direction in the prompt box and press **Generate** (Ctrl+Enter).
 

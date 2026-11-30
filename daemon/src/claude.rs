@@ -22,14 +22,77 @@ impl Claude {
     /// Reads `ANTHROPIC_API_KEY` (and optional `ANTHROPIC_BASE_URL`). The key
     /// stays in the daemon; it is never sent to a browser.
     pub fn from_env() -> Option<Self> {
-        let key = std::env::var("ANTHROPIC_API_KEY").ok().filter(|k| !k.trim().is_empty())?;
+        Self::with_key(&std::env::var("ANTHROPIC_API_KEY").ok()?)
+    }
+
+    /// A client for `key` (blank keys give None); `ANTHROPIC_BASE_URL` still applies.
+    pub fn with_key(key: &str) -> Option<Self> {
+        let key = key.trim();
+        if key.is_empty() {
+            return None;
+        }
         let base = std::env::var("ANTHROPIC_BASE_URL").unwrap_or_else(|_| "https://api.anthropic.com".into());
         let http = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(15))
             .timeout(Duration::from_secs(900))
             .build()
             .ok()?;
-        Some(Claude { http, key: key.trim().into(), base: base.trim_end_matches('/').into() })
+        Some(Claude { http, key: key.into(), base: base.trim_end_matches('/').into() })
+    }
+
+    /// Checks the key with a cheap authenticated call (list one model).
+    pub async fn check(&self) -> Result<(), String> {
+        let resp = self
+            .http
+            .get(format!("{}/v1/models?limit=1", self.base))
+            .header("x-api-key", &self.key)
+            .header("anthropic-version", API_VERSION)
+            .timeout(Duration::from_secs(20))
+            .send()
+            .await
+            .map_err(|e| format!("cannot reach the Claude API: {e}"))?;
+        let status = resp.status();
+        if status.is_success() {
+            return Ok(());
+        }
+        let text = resp.text().await.unwrap_or_default();
+        Err(api_error(status.as_u16(), &text))
+    }
+}
+
+/// Where a key saved by logging in lives: the per-user config folder
+/// (`%APPDATA%\takt\anthropic_key`), never the project.
+pub fn key_file() -> Option<std::path::PathBuf> {
+    crate::tailscale::config_dir().map(|d| d.join("anthropic_key"))
+}
+
+pub fn load_saved_key() -> Option<String> {
+    let k = std::fs::read_to_string(key_file()?).ok()?;
+    let k = k.trim();
+    (!k.is_empty()).then(|| k.to_string())
+}
+
+pub fn save_key(key: &str) -> anyhow::Result<()> {
+    let path = key_file().ok_or_else(|| anyhow::anyhow!("no config folder to save the key in"))?;
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    crate::store::write_atomic(&path, key.trim().as_bytes())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(())
+}
+
+pub fn remove_saved_key() -> anyhow::Result<()> {
+    match key_file() {
+        Some(p) => match std::fs::remove_file(p) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+            _ => Ok(()),
+        },
+        None => Ok(()),
     }
 }
 

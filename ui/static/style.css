@@ -121,3 +121,15 @@ button.primary { border-color: var(--accent); }
 .cand.shown { border-color: #b59cf2; background: rgba(181,156,242,0.08); }
 .cand-head { display: flex; justify-content: space-between; gap: 8px; }
 .cand-comment { color: var(--dim); font-size: 12px; }
+
+#login { width: 380px; color: var(--text); background: var(--panel); border: 1px solid var(--line); border-radius: 6px; padding: 16px; }
+#login::backdrop { background: rgb(0 0 0 / 0.5); }
+#login form { display: flex; flex-direction: column; gap: 10px; }
+#login h3 { margin: 0; font-size: 15px; }
+#login p, #login ol { margin: 0; }
+#login ol { padding-left: 18px; }
+#login .dim { color: var(--dim); font-size: 12px; line-height: 1.5; }
+#login a { color: var(--accent); }
+#login .row { display: flex; gap: 8px; }
+#login-status { min-height: 1em; color: var(--dim); font-size: 12px; }
+#login-status.err { color: var(--bad); }

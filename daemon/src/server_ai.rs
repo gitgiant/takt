@@ -65,7 +65,8 @@ impl App {
             .collect();
         json!({
             "type": "ai",
-            "available": self.ai.is_some(),
+            "available": self.provider().is_some(),
+            "login": self.ai_login.lock().unwrap().as_str(),
             "models": {"model": self.ai_cfg.model, "fastModel": self.ai_cfg.fast_model},
             "sessions": views,
         })
@@ -102,7 +103,7 @@ impl App {
 
     /// Start a request in the background. Returns the clip it writes into.
     pub(crate) fn start_ai(self: &Arc<Self>, req: AiRequest) -> Result<String, String> {
-        let provider = self.ai.clone().ok_or("AI is off: start the daemon with ANTHROPIC_API_KEY set")?;
+        let provider = self.provider().ok_or("AI is off: log in to Claude, or start the daemon with ANTHROPIC_API_KEY set")?;
         let (plan, system) = {
             let e = self.engine.lock().unwrap();
             (ai::plan(&e.project, &e.profiles, &self.ai_cfg, req)?, ai::system_prompt(&e.profiles))

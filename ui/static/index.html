@@ -48,6 +48,7 @@
       <div class="group">
         <button id="pl-toggle" title="Playlist (F5)">Playlist</button>
         <button id="ai-toggle" title="AI panel (A)" hidden>AI</button>
+        <button id="login-open" class="primary" title="Log in with a Claude Platform API key to turn on the AI panel" hidden>Log in to Claude</button>
       </div>
     </header>
 
@@ -207,6 +208,7 @@
         <div class="ai-head">
           <div class="ai-tabs"><button id="ai-tab-clip" title="Write and vary the current clip">Clip</button><button id="ai-tab-song" title="Plan the song and write it section by section">Song</button></div>
           <span id="ai-model" class="dim"></span>
+          <button id="ai-logout" title="Forget the saved API key and turn AI off" hidden>Log out</button>
         </div>
         <div id="ai-clip-tab" class="ai-tab">
         <label>Action <select id="ai-action"></select></label>
@@ -274,6 +276,22 @@
       </aside>
       </section>
     </main>
+    <dialog id="login">
+      <form id="login-form">
+        <h3>Log in to Claude</h3>
+        <p class="dim">The AI panels use a Claude Platform API key. Takt checks it, then saves it on this computer in your user config folder. It stays in the daemon and is never sent back to a browser.</p>
+        <ol class="dim">
+          <li><a href="https://platform.claude.com/settings/keys" target="_blank" rel="noopener noreferrer">Open Claude Platform API keys</a> and create a key.</li>
+          <li>Paste it below.</li>
+        </ol>
+        <input id="login-key" type="password" placeholder="sk-ant-..." autocomplete="off" spellcheck="false" />
+        <div id="login-status"></div>
+        <div class="row">
+          <button id="login-go" class="primary" type="submit">Log in</button>
+          <button id="login-cancel" type="button">Cancel</button>
+        </div>
+      </form>
+    </dialog>
     <script type="module" src="app.js"></script>
   </body>
 </html>

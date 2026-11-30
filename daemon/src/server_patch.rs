@@ -60,7 +60,7 @@ impl App {
                 )
             })
             .collect();
-        json!({"type": "patch", "available": self.ai.is_some(), "sessions": views}).to_string()
+        json!({"type": "patch", "available": self.provider().is_some(), "sessions": views}).to_string()
     }
 
     /// Send a full voice to every routed DX7 track whose device does not have
@@ -126,7 +126,7 @@ impl App {
     }
 
     pub(crate) fn start_patch_ai(self: &Arc<Self>, req: PatchRequest) -> Result<(), String> {
-        let provider = self.ai.clone().ok_or("AI is off: start the daemon with ANTHROPIC_API_KEY set")?;
+        let provider = self.provider().ok_or("AI is off: log in to Claude, or start the daemon with ANTHROPIC_API_KEY set")?;
         let (text, _device, _current) = {
             let e = self.engine.lock().unwrap();
             patch::user_text(&e.project, &e.profiles, &req)?

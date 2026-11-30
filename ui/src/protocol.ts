@@ -307,6 +307,8 @@ export interface AiSession {
 export interface AiMsg {
   type: "ai";
   available: boolean;
+  /** Where the key came from: "env" (ANTHROPIC_API_KEY) or "saved" (logged in here). */
+  login: "env" | "saved" | null;
   models: { model: string; fastModel: string };
   /** Keyed by clip id. */
   sessions: Record<string, AiSession>;
@@ -517,6 +519,15 @@ export class Client {
       this.pending.set(reqId, resolve);
       this.raw({ ...msg, reqId });
     });
+  }
+
+  /** Check and save a Claude Platform API key in the daemon; turns AI on. */
+  aiLogin(key: string): Promise<Ack> {
+    return this.request({ type: "aiLogin", key });
+  }
+
+  aiLogout(): Promise<Ack> {
+    return this.request({ type: "aiLogout" });
   }
 
   cmd(cmd: Command): Promise<Ack> {

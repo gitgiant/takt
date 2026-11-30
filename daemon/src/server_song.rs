@@ -64,7 +64,7 @@ impl App {
         let s = self.song.lock().unwrap();
         json!({
             "type": "song",
-            "available": self.ai.is_some(),
+            "available": self.provider().is_some(),
             "status": if s.running.is_some() { "running" } else if s.error.is_some() { "error" } else { "idle" },
             "kind": s.running.as_ref().map(|r| r.kind),
             "section": s.running.as_ref().and_then(|r| r.section),
@@ -115,7 +115,7 @@ impl App {
         let model = self.ai_cfg.model.clone();
         let mut s = self.song.lock().unwrap();
         self.load_song_history(&mut s);
-        let provider = self.ai.clone().ok_or("AI is off: start the daemon with ANTHROPIC_API_KEY set")?;
+        let provider = self.provider().ok_or("AI is off: log in to Claude, or start the daemon with ANTHROPIC_API_KEY set")?;
         if s.running.is_some() {
             return Err("song AI is already working".into());
         }
@@ -145,7 +145,7 @@ impl App {
         let model = self.ai_cfg.model.clone();
         let mut s = self.song.lock().unwrap();
         self.load_song_history(&mut s);
-        let provider = self.ai.clone().ok_or("AI is off: start the daemon with ANTHROPIC_API_KEY set")?;
+        let provider = self.provider().ok_or("AI is off: log in to Claude, or start the daemon with ANTHROPIC_API_KEY set")?;
         if s.running.is_some() {
             return Err("song AI is already working".into());
         }
