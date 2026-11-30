@@ -36,6 +36,21 @@ pub fn pick<S: AsRef<str>>(names: &[S], pattern: &str) -> Option<usize> {
         .or_else(|| names.iter().position(|n| matches(n.as_ref(), pattern)))
 }
 
+/// Numbers repeated port names in order ("FM-1 Midi", "FM-1 Midi #2"), so two
+/// identical units (WinMM gives both the same name) can be told apart and
+/// picked separately. The numbering follows the driver's port order.
+pub fn dedupe(names: Vec<String>) -> Vec<String> {
+    let mut seen: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    names
+        .into_iter()
+        .map(|n| {
+            let k = seen.entry(n.to_lowercase()).or_insert(0);
+            *k += 1;
+            if *k == 1 { n } else { format!("{n} #{k}") }
+        })
+        .collect()
+}
+
 pub fn default_backend() -> Arc<dyn MidiBackend> {
     #[cfg(any(windows, feature = "alsa"))]
     {
@@ -66,16 +81,16 @@ mod real {
     impl MidiBackend for Midir {
         fn output_names(&self) -> Vec<String> {
             let Ok(out) = MidiOutput::new("takt") else { return vec![] };
-            out.ports().iter().filter_map(|p| out.port_name(p).ok()).collect()
+            dedupe(out.ports().iter().map(|p| out.port_name(p).unwrap_or_default()).collect())
         }
         fn input_names(&self) -> Vec<String> {
             let Ok(inp) = MidiInput::new("takt") else { return vec![] };
-            inp.ports().iter().filter_map(|p| inp.port_name(p).ok()).collect()
+            dedupe(inp.ports().iter().map(|p| inp.port_name(p).unwrap_or_default()).collect())
         }
         fn open_output(&self, pattern: &str) -> Result<(String, Box<dyn MidiOut>)> {
             let out = MidiOutput::new("takt")?;
             let ports = out.ports();
-            let names: Vec<String> = ports.iter().map(|p| out.port_name(p).unwrap_or_default()).collect();
+            let names = dedupe(ports.iter().map(|p| out.port_name(p).unwrap_or_default()).collect());
             let i = pick(&names, pattern).ok_or_else(|| anyhow!("no MIDI output matching '{pattern}'"))?;
             let name = names[i].clone();
             let conn = out
@@ -92,7 +107,7 @@ mod real {
             // Drop SysEx and timing (clock, active sensing) at the driver.
             inp.ignore(midir::Ignore::All);
             let ports = inp.ports();
-            let names: Vec<String> = ports.iter().map(|p| inp.port_name(p).unwrap_or_default()).collect();
+            let names = dedupe(ports.iter().map(|p| inp.port_name(p).unwrap_or_default()).collect());
             let i = pick(&names, pattern).ok_or_else(|| anyhow!("no MIDI input matching '{pattern}'"))?;
             let name = names[i].clone();
             let conn = inp
@@ -200,5 +215,13 @@ mod tests {
         assert_eq!(pick(&names, ""), None);
         let names = ["2- FM-1", "FM-1"];
         assert_eq!(pick(&names, "FM-1"), Some(1));
+    }
+
+    #[test]
+    fn identical_units_get_numbered_and_stay_pickable() {
+        let names = dedupe(vec!["FM-1 Midi".into(), "ZOOM L6max".into(), "FM-1 Midi".into(), "fm-1 midi".into()]);
+        assert_eq!(names, ["FM-1 Midi", "ZOOM L6max", "FM-1 Midi #2", "fm-1 midi #3"]);
+        assert_eq!(pick(&names, "FM-1 Midi"), Some(0));
+        assert_eq!(pick(&names, "FM-1 Midi #2"), Some(2));
     }
 }

@@ -10,10 +10,13 @@ const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as 
 export class LoginPanel {
   private msg: AiMsg | null = null;
   private busy = false;
+  /** Open the AI panel once the daemon reports AI on after a login. */
+  private openAfterLogin = false;
 
   constructor(
     private client: Client,
     private status: (text: string, error?: boolean) => void,
+    private onLogin: () => void,
   ) {
     const dialog = $<HTMLDialogElement>("login");
     $("login-open").onclick = () => this.open();
@@ -38,6 +41,13 @@ export class LoginPanel {
     $("login-open").hidden = m.available;
     $("ai-logout").hidden = m.login !== "saved";
     if (m.available) $<HTMLDialogElement>("login").close();
+    this.maybeOpen();
+  }
+
+  private maybeOpen() {
+    if (!this.openAfterLogin || !this.msg?.available) return;
+    this.openAfterLogin = false;
+    this.onLogin();
   }
 
   private note(text: string, error = false) {
@@ -66,7 +76,9 @@ export class LoginPanel {
     }
     input.value = "";
     $<HTMLDialogElement>("login").close();
-    this.status("logged in to Claude: AI is on (A opens the panel)");
+    this.status("logged in to Claude: AI is on (the AI button or A opens the panel)");
+    this.openAfterLogin = true;
+    this.maybeOpen();
   }
 
   private async logout() {

@@ -185,7 +185,7 @@ const ai: AiPanel = new AiPanel({
   status: setStatus,
   invalidate: () => roll.invalidate(),
 });
-const login = new LoginPanel(client, setStatus);
+const login = new LoginPanel(client, setStatus, () => ai.toggle(true));
 // Selection changes alter what the panel works on.
 $("roll").addEventListener("pointerup", () => ai.render());
 $("roll").addEventListener("pointerdown", () => (pane = "roll"));
