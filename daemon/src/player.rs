@@ -482,45 +482,151 @@ impl Drop for Player {
     }
 }
 
+type Opened = (String, anyhow::Result<(String, Box<dyn MidiOut>)>);
+
+/// Output ports by pattern. Opening a port is slow on Windows (about 140 ms
+/// for the first one in a process, several ms after that), so it never
+/// happens inside the timing loop: [`Ports::open_now`] opens before the clock
+/// starts, and [`Ports::want`] hands the open to a helper thread while playing.
 struct Ports {
-    backend: Arc<dyn MidiBackend>,
     open: HashMap<String, Box<dyn MidiOut>>,
     failed: HashMap<String, Instant>,
+    /// Asked of the opener thread, not back yet.
+    pending: std::collections::HashSet<String>,
+    /// Must-deliver messages (play-through, patches) waiting for their port.
+    queued: HashMap<String, Vec<Vec<u8>>>,
+    backend: Arc<dyn MidiBackend>,
+    req: mpsc::Sender<String>,
+    done: mpsc::Receiver<Opened>,
     status: Arc<Status>,
 }
 
+/// Wait this long before trying a port that failed to open again.
+const RETRY: Duration = Duration::from_secs(3);
+
 impl Ports {
-    fn send(&mut self, pattern: &str, msg: &[u8]) {
-        if !self.open.contains_key(pattern) {
-            if let Some(t) = self.failed.get(pattern) {
-                if t.elapsed() < Duration::from_secs(3) {
-                    return;
+    fn new(backend: Arc<dyn MidiBackend>, status: Arc<Status>) -> Self {
+        let (req, req_rx) = mpsc::channel::<String>();
+        let (done_tx, done) = mpsc::channel::<Opened>();
+        let b = backend.clone();
+        thread::Builder::new()
+            .name("takt-port-open".into())
+            .spawn(move || {
+                for pattern in req_rx {
+                    let r = b.open_output(&pattern);
+                    if done_tx.send((pattern, r)).is_err() {
+                        break;
+                    }
+                }
+            })
+            .expect("spawn port opener thread");
+        Ports { open: HashMap::new(), failed: HashMap::new(), pending: Default::default(), queued: HashMap::new(), backend, req, done, status }
+    }
+
+    fn ready(&self, pattern: &str) -> bool {
+        self.open.contains_key(pattern)
+    }
+
+    fn retry_due(&self, pattern: &str) -> bool {
+        self.failed.get(pattern).is_none_or(|t| t.elapsed() >= RETRY)
+    }
+
+    fn opened(&mut self, pattern: String, r: anyhow::Result<(String, Box<dyn MidiOut>)>) {
+        match r {
+            Ok((name, out)) => {
+                tracing::info!("opened MIDI output '{name}' for '{pattern}'");
+                self.failed.remove(&pattern);
+                self.open.insert(pattern.clone(), out);
+                for msg in self.queued.remove(&pattern).unwrap_or_default() {
+                    self.send(&pattern, &msg);
                 }
             }
-            match self.backend.open_output(pattern) {
-                Ok((name, out)) => {
-                    tracing::info!("opened MIDI output '{name}' for '{pattern}'");
-                    self.failed.remove(pattern);
-                    self.open.insert(pattern.to_string(), out);
-                    self.publish_errors();
+            Err(e) => {
+                if !self.failed.contains_key(&pattern) {
+                    tracing::warn!("{e}");
                 }
-                Err(e) => {
-                    if !self.failed.contains_key(pattern) {
-                        tracing::warn!("{e}");
-                    }
-                    self.failed.insert(pattern.to_string(), Instant::now());
-                    self.publish_errors();
-                    return;
-                }
+                self.queued.remove(&pattern);
+                self.failed.insert(pattern, Instant::now());
             }
         }
-        if let Some(out) = self.open.get_mut(pattern) {
-            if let Err(e) = out.send(msg) {
-                tracing::warn!("send to '{pattern}' failed: {e}; reopening");
-                self.open.remove(pattern);
-                self.failed.insert(pattern.to_string(), Instant::now());
-                self.publish_errors();
+        self.publish_errors();
+    }
+
+    /// Open these ports now, blocking: for use before the clock starts.
+    fn open_now<'a>(&mut self, patterns: impl IntoIterator<Item = &'a str>) {
+        self.poll();
+        for p in patterns {
+            // One already being opened in the background: wait for it.
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while self.pending.contains(p) {
+                let Some(left) = deadline.checked_duration_since(Instant::now()) else { break };
+                match self.done.recv_timeout(left) {
+                    Ok((q, r)) => {
+                        self.pending.remove(&q);
+                        if !self.ready(&q) {
+                            self.opened(q, r);
+                        }
+                    }
+                    Err(_) => break,
+                }
             }
+            if p.is_empty() || self.ready(p) || self.pending.contains(p) || !self.retry_due(p) {
+                continue;
+            }
+            let r = self.backend.open_output(p);
+            self.opened(p.to_string(), r);
+        }
+    }
+
+    /// Ask the opener thread for a port that is not open; never blocks.
+    fn want(&mut self, pattern: &str) {
+        if pattern.is_empty() || self.ready(pattern) || self.pending.contains(pattern) || !self.retry_due(pattern) {
+            return;
+        }
+        if self.req.send(pattern.to_string()).is_ok() {
+            self.pending.insert(pattern.to_string());
+        }
+    }
+
+    /// Take in ports the opener thread has finished with.
+    fn poll(&mut self) {
+        while let Ok((pattern, r)) = self.done.try_recv() {
+            self.pending.remove(&pattern);
+            // A blocking open may have beaten it; keep that one.
+            if self.ready(&pattern) {
+                continue;
+            }
+            self.opened(pattern, r);
+        }
+    }
+
+    /// Deliver a message that must not be lost (play-through, SysEx): stopped,
+    /// open the port right away; playing, queue it until the port opens.
+    fn send_sure(&mut self, pattern: &str, msg: &[u8], playing: bool) {
+        if !self.ready(pattern) {
+            if !playing {
+                self.open_now([pattern]);
+            } else if !pattern.is_empty() && self.retry_due(pattern) {
+                self.queued.entry(pattern.to_string()).or_default().push(msg.to_vec());
+                self.want(pattern);
+                return;
+            }
+        }
+        self.send(pattern, msg);
+    }
+
+    /// Send if the port is open; otherwise ask for it and drop the message,
+    /// rather than stall every other track while it opens.
+    fn send(&mut self, pattern: &str, msg: &[u8]) {
+        let Some(out) = self.open.get_mut(pattern) else {
+            self.want(pattern);
+            return;
+        };
+        if let Err(e) = out.send(msg) {
+            tracing::warn!("send to '{pattern}' failed: {e}; reopening");
+            self.open.remove(pattern);
+            self.failed.insert(pattern.to_string(), Instant::now());
+            self.publish_errors();
         }
     }
     fn publish_errors(&self) {
@@ -546,7 +652,12 @@ fn run(backend: Arc<dyn MidiBackend>, mut snap: Arc<Snapshot>, rx: mpsc::Receive
         // 1 ms scheduler granularity instead of the default 15.6 ms.
         windows_sys::Win32::Media::timeBeginPeriod(1);
     }
-    let mut ports = Ports { backend, open: HashMap::new(), failed: HashMap::new(), status: status.clone() };
+    // Load the MIDI drivers now: the first open in a process is the slow one.
+    let _ = backend.output_names();
+    let mut ports = Ports::new(backend, status.clone());
+    for p in routed(&snap) {
+        ports.want(p);
+    }
     let mut playing = false;
     let mut anchor = Anchor { at: Instant::now(), tick: 0.0, bpm: snap.bpm.max(1.0) };
     let mut cursor: u64 = 0;
@@ -588,6 +699,9 @@ fn run(backend: Arc<dyn MidiBackend>, mut snap: Arc<Snapshot>, rx: mpsc::Receive
                     from
                 };
                 status.song.store(as_song, Ordering::Relaxed);
+                // Open every routed port before the clock starts, so the
+                // downbeat waits a few ms instead of the first notes landing late.
+                ports.open_now(routed(&snap));
                 let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(1);
                 SEED.set(mix(nanos));
                 anchor = Anchor { at: Instant::now(), tick: from as f64, bpm: snap.bpm.max(1.0) };
@@ -649,16 +763,20 @@ fn run(backend: Arc<dyn MidiBackend>, mut snap: Arc<Snapshot>, rx: mpsc::Receive
                     }
                 }
                 snap = s;
+                for p in routed(&snap) {
+                    ports.want(p);
+                }
                 // New notes may be due sooner than what we were waiting for.
                 next_at = Instant::now();
             }
-            Some(Cmd::Thru { port, msg }) => ports.send(&port, &msg),
+            Some(Cmd::Thru { port, msg }) => ports.send_sure(&port, &msg, playing),
             Some(Cmd::Shutdown) => {
                 all_off(&mut ports, &mut sounding);
                 break;
             }
             None => {}
         }
+        ports.poll();
         if !playing || Instant::now() + SPIN < next_at {
             continue;
         }
@@ -769,6 +887,21 @@ fn run(backend: Arc<dyn MidiBackend>, mut snap: Arc<Snapshot>, rx: mpsc::Receive
     }
 }
 
+/// Every port the snapshot can send to.
+fn routed(snap: &Snapshot) -> Vec<&str> {
+    let mut v: Vec<&str> = snap
+        .tracks
+        .iter()
+        .map(|t| t.port.as_str())
+        .chain(snap.song.iter().map(|t| t.port.as_str()))
+        .chain(snap.clock_out.iter().map(String::as_str))
+        .filter(|p| !p.is_empty())
+        .collect();
+    v.sort_unstable();
+    v.dedup();
+    v
+}
+
 fn all_off(ports: &mut Ports, sounding: &mut Vec<Sounding>) {
     for n in sounding.drain(..) {
         ports.send(&n.port, &[0x80 | (n.channel - 1), n.pitch, 0]);
@@ -825,6 +958,53 @@ mod tests {
         let sixteenth = |start| Note { id: 1, pitch: 60, start, length: 240, velocity: 100, muted: false, chance: 100 };
         assert_eq!(swung_length(&sixteenth(0), 66), 316);
         assert_eq!(swung_length(&sixteenth(240), 66), 164);
+    }
+
+    /// A backend whose ports take `open_ms` to open, like WinMM.
+    struct SlowOpen {
+        mock: Arc<Mock>,
+        open_ms: u64,
+    }
+    impl MidiBackend for SlowOpen {
+        fn output_names(&self) -> Vec<String> {
+            self.mock.output_names()
+        }
+        fn input_names(&self) -> Vec<String> {
+            vec![]
+        }
+        fn open_output(&self, pattern: &str) -> anyhow::Result<(String, Box<dyn MidiOut>)> {
+            thread::sleep(Duration::from_millis(self.open_ms));
+            self.mock.open_output(pattern)
+        }
+        fn open_input(&self, _: &str, _: Box<dyn FnMut(Instant, &[u8]) + Send>) -> anyhow::Result<(String, Box<dyn Send>)> {
+            anyhow::bail!("no inputs")
+        }
+    }
+
+    #[test]
+    fn slow_port_opens_never_make_notes_late() {
+        let mock = Arc::new(Mock::new(vec!["Synth A".into(), "Synth B".into()]));
+        let sent = mock.sent.clone();
+        let track = |port: &str| PlayTrack { port: port.into(), channel: 1, swing: 50, clip: clip(1920, &[0, 240, 480, 720, 960, 1200, 1440, 1680]) };
+        let a = Snapshot { bpm: 600.0, tracks: vec![track("synth a")], ..Default::default() };
+        let player = Player::spawn(Arc::new(SlowOpen { mock, open_ms: 120 }), a.clone());
+        // Starting waits for the open; the first note is still on time.
+        player.play(0);
+        thread::sleep(Duration::from_millis(250));
+        // Routing a second port mid-play opens it in the background.
+        player.update(Snapshot { tracks: vec![track("synth a"), track("synth b")], ..a });
+        thread::sleep(Duration::from_millis(400));
+        player.stop();
+        thread::sleep(Duration::from_millis(50));
+        let jitter = player.status.jitter();
+        drop(player);
+
+        let sent = sent.lock().unwrap();
+        let on = |port: &str| sent.iter().filter(|m| m.0 == port && m.2[0] == 0x90).count();
+        assert!(on("Synth A") > 20, "track A kept playing: {}", on("Synth A"));
+        assert!(on("Synth B") > 5, "track B joined once its port opened: {}", on("Synth B"));
+        // Opens cost 120 ms each; none of that may land on a note.
+        assert!(jitter.max_us < 40_000, "{jitter:?}");
     }
 
     #[test]
