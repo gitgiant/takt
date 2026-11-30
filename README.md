@@ -2,7 +2,7 @@
 
 MIDI composition and sequencing for external synths: a Rust daemon (`taktd`) that owns MIDI, clock and project state, and an FL Studio-style piano roll in the browser. See [prd.md](prd.md).
 
-Status: **M0 spike, M1 piano roll, M2 tracks, M3 AI clips** (the v0.1 cut line), **M4 timeline**, **M5 song AI**, **M6 patches**. Polish (M7) is next.
+Status: **M0 spike, M1 piano roll, M2 tracks, M3 AI clips** (the v0.1 cut line), **M4 timeline**, **M5 song AI**, **M6 patches**, **M7 polish**: every PRD milestone is in. Not yet tried on the real hardware rig.
 
 ## Run (Windows)
 
@@ -55,6 +55,24 @@ The **Song** tab of the AI panel arranges the whole song in stages.
 
 Keeping a section replaces what the tracks named in it play over its bars: placements that start earlier are cut at the section start, ones that start inside are removed. Tracks not named in the section are left alone, and each track's current clip stays as it was. New clips are named after the section and track (`drop-bass`). **Scale lock** keeps written notes in the project's key. Planning and writing use the larger model; the planning conversation and a log are in `history/song.json`. Written sections waiting to be kept live in the daemon's memory, as clip candidates do.
 
+## Tools, chance and CC lanes
+
+**Tools** (O) works on the selected notes, or the whole clip when nothing is selected; each action is one undo step and needs no API key:
+
+- **Transform:** transpose by semitones, invert (around the middle of the notes' range; in key when **Lock** is on), retrograde, rotate by snap steps (wrapping round the clip), humanize (random timing and velocity), strum (spread chords, up or down), chord stamp (triads, 7ths, sus4 in key, or major, minor, power, octave), and **Chance %**.
+- **Euclidean rhythm:** hits spread over steps (Bjorklund), rotated, one step per snap value, added over the whole clip on one note.
+- **Random in key:** notes in the clip's key between Low and High, Density per step, seeded (the same seed gives the same notes; Add moves to the next seed).
+
+**Chance** is per-step probability: a note with chance 40 plays on about 40% of passes through the clip, rolled anew each pass and each time playback starts. Notes that only sometimes play are drawn fainter. Chance does not survive `.mid` export (the file gets every note).
+
+**Lane** (toolbar) switches the strip under the notes between **Velocity**, **Chance %** and controller lanes: the device profile's CCs, common ones (mod wheel, volume, pan, expression, sustain, resonance, cutoff), CCs already in the clip, or **Other CC...**. In a CC lane, drag to draw values on the snap grid (fast drags ramp between points), right-drag to erase; values hold until the next point and loop with the clip. Each stroke is one undo step. CC plays in pattern and song mode and goes through `.mid` export and import.
+
+## Remote use (Tailscale)
+
+`taktd serve --tailscale` also listens on this machine's Tailscale address (same port), accepts its MagicDNS names, and requires a token. Without `--token`/`TAKT_TOKEN` it makes one and keeps it in your config folder (`%APPDATA%\takt\token`, or `~/.config/takt/token`), never in the project. It prints a link like `http://studio.tail1234.ts.net:7878/?token=...`; open it on the other device. The browser keeps the token for that host and removes it from the address bar. If the token is wrong or missing the status bar says so.
+
+Several browsers can edit at once. Every change goes through the daemon and reaches every client; track settings change field by field, so two people editing different settings of a track do not undo each other. The status bar shows how many clients are connected. Idle connections are kept alive with pings, and a client that falls behind is resynced in full.
+
 ## Patches (DX7 voices)
 
 Tracks on a DX7-type device (the FM-1 and SMK-37 profiles) get a **Patch** button (V) that opens the patch panel.
@@ -69,7 +87,7 @@ Tracks on a DX7-type device (the FM-1 and SMK-37 profiles) get a **Patch** butto
 
 | Command | What it does |
 | --- | --- |
-| `taktd serve [--project DIR] [--bind ADDR] [--token T] [--allow-host NAME]` | Daemon + UI. Binding beyond loopback requires `--token` (or `TAKT_TOKEN`). |
+| `taktd serve [--project DIR] [--bind ADDR] [--token T] [--allow-host NAME] [--tailscale]` | Daemon + UI. Binding beyond loopback requires `--token` (or `TAKT_TOKEN`). `--tailscale`: see Remote use. |
 | `taktd ports` | List MIDI inputs and outputs. |
 | `taktd spike [--seconds 10] [--bpm 120] [--port NAME]...` | M0: quarter notes + MIDI clock to every output (or the named ones), then a scheduler-lateness report. |
 | `taktd send-voice --port NAME [--channel 1] [--syx F \| --json F] [--export F]` | Send a DX7 voice (INIT VOICE by default) to the edit buffer. |
@@ -98,11 +116,12 @@ Port names match by case-insensitive substring, e.g. `--port fm-1`.
 | G | Ghost notes from other tracks, looped at their own lengths |
 | A | AI panel (when an API key is set) |
 | V | Patch panel (DX7 tracks) |
+| O | Tools panel |
 | M | Pattern / Song mode |
 | F5 | Show / hide the playlist |
 | Ctrl+B | Duplicate the playlist selection (when the playlist has focus) |
 | Wheel / Shift+wheel / Ctrl+wheel / Alt+wheel | Scroll pitch / scroll time / zoom time / row height |
-| Velocity lane | Drag across bars to set velocity |
+| Lane | Velocity / Chance: drag across bars. CC: drag to draw, right-drag to erase |
 
 ## Develop
 
@@ -133,6 +152,7 @@ daemon/src/
   server_ai.rs per-clip AI sessions, audition, keep, history
   song.rs     song AI: section map, fill prompts, part shaping, keep commands
   server_song.rs song AI session: plan, approve, fill, audition, keep, history
+  tailscale.rs Tailscale mode: tailnet address and names, token file
   patch.rs    DX7 tracks, AI patch design prompt, schema and lenient voice reading
   server_patch.rs voice recall, live parameter changes, .syx, patch AI sessions
 daemon/devices/ built-in device profiles
@@ -141,6 +161,7 @@ ui/src/
   pianoroll.ts canvas editor
   ai.ts       AI panel: requests, candidates, keep (helpers unit-tested)
   playlist.ts song playlist canvas
+  tools.ts    offline tools: invert, strum, chords, Euclid, random... (unit-tested)
   patch.ts    patch panel: voice editor, .syx, AI design (parameter map unit-tested)
   song.ts     song AI tab: map editor, sections, ghosts (helpers unit-tested)
   arrange.ts  playlist logic: move, resize, duplicate, clip ids (unit-tested)

@@ -203,7 +203,7 @@ mod tests {
     use super::*;
 
     fn n(id: u64, pitch: u8, start: u32, length: u32) -> Note {
-        Note { id, pitch, start, length, velocity: 100, muted: false }
+        Note { id, pitch, start, length, velocity: 100, muted: false, chance: 100 }
     }
 
     fn profile(voices: u8, lo: u8, hi: u8) -> DeviceProfile {

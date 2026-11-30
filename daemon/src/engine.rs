@@ -23,6 +23,22 @@ pub enum Command {
     SetBpm { bpm: f64 },
     AddTrack { track: Track },
     UpdateTrack { track: Track },
+    /// Change only the given fields of a track, so clients editing different
+    /// fields at once do not overwrite each other. `patch: ""` clears the patch.
+    EditTrack {
+        id: String,
+        name: Option<String>,
+        device: Option<String>,
+        port: Option<String>,
+        channel: Option<u8>,
+        clip: Option<String>,
+        mute: Option<bool>,
+        solo: Option<bool>,
+        swing: Option<u8>,
+        patch: Option<String>,
+    },
+    /// Replace one controller's events in a clip (a CC lane).
+    SetCc { clip: String, cc: u8, events: Vec<CcEvent> },
     RemoveTrack { id: String },
     SetClockOut { ports: Vec<String> },
     /// Input port pattern for the note keyboard; empty disables input.
@@ -273,8 +289,9 @@ fn apply_edit(p: &mut Project, profiles: &Profiles, cmd: Command, out: &mut Outc
                     return Err(format!("clip length {len} out of range"));
                 }
                 c.length_ticks = len;
-                // Notes past the new end are dropped; undo brings them back.
+                // Notes and CC past the new end are dropped; undo brings them back.
                 c.notes.retain(|n| n.start < len);
+                c.cc.retain(|e| e.tick < len);
             }
             if let Some(k) = key {
                 c.key = k;
@@ -338,6 +355,49 @@ fn apply_edit(p: &mut Project, profiles: &Profiles, cmd: Command, out: &mut Outc
             if let Some(c) = p.clips.get_mut(&track.clip) {
                 c.device = track.device;
             }
+        }
+        Command::EditTrack { id, name, device, port, channel, clip, mute, solo, swing, patch } => {
+            let mut t = p.meta.tracks.iter().find(|t| t.id == id).cloned().ok_or_else(|| format!("no track '{id}'"))?;
+            if let Some(x) = name {
+                t.name = x;
+            }
+            if let Some(x) = device {
+                t.device = x;
+            }
+            if let Some(x) = port {
+                t.port = x;
+            }
+            if let Some(x) = channel {
+                t.channel = x;
+            }
+            if let Some(x) = clip {
+                t.clip = x;
+            }
+            if let Some(x) = mute {
+                t.mute = x;
+            }
+            if let Some(x) = solo {
+                t.solo = x;
+            }
+            if let Some(x) = swing {
+                t.swing = x;
+            }
+            if let Some(x) = patch {
+                t.patch = (!x.is_empty()).then_some(x);
+            }
+            return apply_edit(p, profiles, Command::UpdateTrack { track: t }, out);
+        }
+        Command::SetCc { clip, cc, mut events } => {
+            let c = clip_mut(p, &clip)?;
+            for e in &mut events {
+                e.cc = cc;
+                validate_cc(e, c.length_ticks)?;
+            }
+            events.sort_by_key(|e| e.tick);
+            events.dedup_by_key(|e| e.tick);
+            c.cc.retain(|e| e.cc != cc);
+            c.cc.extend(events);
+            c.cc.sort_by_key(|e| (e.tick, e.cc));
         }
         Command::RemoveTrack { id } => {
             let before = p.meta.tracks.len();
@@ -555,7 +615,7 @@ mod tests {
     use super::*;
 
     fn note(pitch: u8, start: u32) -> Note {
-        Note { id: 0, pitch, start, length: 240, velocity: 100, muted: false }
+        Note { id: 0, pitch, start, length: 240, velocity: 100, muted: false, chance: 100 }
     }
 
     #[test]
@@ -677,6 +737,37 @@ mod tests {
 
     fn place(start: u32) -> Placement {
         Placement { id: 0, track: "track-1".into(), clip: "clip-1".into(), start, length: PPQ * 4 }
+    }
+
+    #[test]
+    fn edit_track_changes_only_given_fields_and_cc_lanes_replace() {
+        let mut e = Engine::new(Project::new("t"));
+        let edit = |swing: Option<u8>, port: Option<&str>| Command::EditTrack {
+            id: "track-1".into(), name: None, device: None, port: port.map(String::from), channel: None,
+            clip: None, mute: None, solo: None, swing, patch: None,
+        };
+        // Two clients: one sets swing, the other the port; both survive.
+        e.apply(edit(Some(60), None)).unwrap();
+        e.apply(edit(None, Some("FM-1"))).unwrap();
+        let t = &e.project.meta.tracks[0];
+        assert_eq!((t.swing, t.port.as_str()), (60, "FM-1"));
+        assert!(e.apply(edit(Some(99), None)).is_err(), "validated like updateTrack");
+
+        let ev = |tick, value| CcEvent { cc: 0, tick, value };
+        e.apply(Command::SetCc { clip: "clip-1".into(), cc: 74, events: vec![ev(960, 100), ev(0, 10), ev(0, 11)] }).unwrap();
+        e.apply(Command::SetCc { clip: "clip-1".into(), cc: 1, events: vec![ev(0, 5)] }).unwrap();
+        let cc: Vec<_> = e.project.clips["clip-1"].cc.iter().map(|x| (x.cc, x.tick, x.value)).collect();
+        assert_eq!(cc, vec![(1, 0, 5), (74, 0, 10), (74, 960, 100)]);
+        e.apply(Command::SetCc { clip: "clip-1".into(), cc: 74, events: vec![] }).unwrap();
+        assert_eq!(e.project.clips["clip-1"].cc.len(), 1);
+        e.apply(Command::Undo).unwrap();
+        assert_eq!(e.project.clips["clip-1"].cc.len(), 3);
+        assert!(e.apply(Command::SetCc { clip: "clip-1".into(), cc: 121, events: vec![ev(0, 0)] }).is_err());
+        assert!(e.apply(Command::SetCc { clip: "clip-1".into(), cc: 7, events: vec![ev(PPQ * 99, 0)] }).is_err());
+        let mut n = Note { id: 0, pitch: 60, start: 0, length: 10, velocity: 90, muted: false, chance: 0 };
+        assert!(e.apply(Command::AddNotes { clip: "clip-1".into(), notes: vec![n.clone()] }).is_err());
+        n.chance = 50;
+        e.apply(Command::AddNotes { clip: "clip-1".into(), notes: vec![n] }).unwrap();
     }
 
     #[test]

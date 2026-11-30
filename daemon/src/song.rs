@@ -380,7 +380,7 @@ pub fn shape_fill(p: &Project, profiles: &Profiles, req: &FillRequest, raw: &Raw
                 start: r.start as u32,
                 length: r.length.clamp(1, len as i64) as u32,
                 velocity: r.velocity.clamp(1, 127) as u8,
-                muted: false,
+                muted: false, chance: 100,
             })
             .collect();
         if req.scale_lock {

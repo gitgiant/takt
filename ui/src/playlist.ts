@@ -17,7 +17,8 @@ export interface PlaylistHost {
   /** Show this track's clip in the piano roll (selects the track too). */
   openClip(track: string, clip: string): void;
   selectTrack(track: string): void;
-  updateTrack(track: Track): void;
+  /** Change only the given fields of a track. */
+  editTrack(id: string, patch: Partial<Omit<Track, "id">>): void;
   grid(): number;
   /** Song position while the song plays, else null. */
   songPos(): number | null;
@@ -304,8 +305,8 @@ export class Playlist {
       if (!t || y < RULER_H) return;
       const ly = y - this.laneY(this.yToLane(y));
       if (ly > this.laneH - 20 && x > HEAD_W - 48) {
-        if (x < HEAD_W - 26) this.host.updateTrack({ ...t, mute: !t.mute });
-        else this.host.updateTrack({ ...t, solo: !t.solo });
+        if (x < HEAD_W - 26) this.host.editTrack(t.id, { mute: !t.mute });
+        else this.host.editTrack(t.id, { solo: !t.solo });
         return;
       }
       this.host.selectTrack(t.id);

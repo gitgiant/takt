@@ -21,7 +21,9 @@ use axum::{
     response::{IntoResponse, Response},
     routing::get,
 };
+use anyhow::Context as _;
 use serde::Deserialize;
+use std::future::IntoFuture;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -34,6 +36,8 @@ use tower_http::services::ServeDir;
 pub struct Config {
     pub project_dir: PathBuf,
     pub bind: SocketAddr,
+    /// More addresses to listen on (Tailscale mode adds the tailnet address).
+    pub extra_binds: Vec<SocketAddr>,
     pub token: Option<String>,
     /// Extra host names accepted in the Host header (e.g. a Tailscale name).
     pub allow_hosts: Vec<String>,
@@ -61,6 +65,8 @@ pub struct App {
     /// Patch AI sessions by track.
     pub(crate) patch_ai: Mutex<HashMap<String, crate::server_patch::PatchSession>>,
     pub(crate) patch_sent: Mutex<crate::server_patch::Sent>,
+    /// Connected WebSocket clients.
+    clients: std::sync::atomic::AtomicUsize,
 }
 
 #[derive(Deserialize)]
@@ -146,6 +152,7 @@ impl App {
             "portErrors": *self.player.status.port_errors.lock().unwrap(),
             "jitter": self.player.status.jitter(),
             "input": self.input.status(),
+            "clients": self.clients.load(std::sync::atomic::Ordering::Relaxed),
         })
         .to_string()
     }
@@ -236,18 +243,24 @@ impl App {
     fn import_mid(&self, clip: &str, data: &str) -> Result<(crate::engine::Outcome, u64, smf::Imported), String> {
         let bytes = B64.decode(data.trim()).map_err(|e| format!("bad file data: {e}"))?;
         let mut im = smf::import(&bytes, MAX_CLIP_TICKS)?;
-        let existing: Vec<u64> = {
+        let (existing, old_cc): (Vec<u64>, Vec<u8>) = {
             let e = self.engine.lock().unwrap();
-            e.project.clips.get(clip).ok_or_else(|| format!("no clip '{clip}'"))?.notes.iter().map(|n| n.id).collect()
+            let c = e.project.clips.get(clip).ok_or_else(|| format!("no clip '{clip}'"))?;
+            (c.notes.iter().map(|n| n.id).collect(), c.cc.iter().map(|e| e.cc).collect())
         };
         let notes: Vec<Note> = std::mem::take(&mut im.notes);
-        let (out, rev) = self.apply(Command::Batch {
-            cmds: vec![
-                Command::DeleteNotes { clip: clip.into(), ids: existing },
-                Command::SetClip { clip: clip.into(), length_ticks: Some(im.length_ticks), key: None, scale: None },
-                Command::AddNotes { clip: clip.into(), notes },
-            ],
-        })?;
+        let mut cmds = vec![
+            Command::DeleteNotes { clip: clip.into(), ids: existing },
+            Command::SetClip { clip: clip.into(), length_ticks: Some(im.length_ticks), key: None, scale: None },
+        ];
+        // The file's controllers replace the clip's CC lanes.
+        let mut numbers: std::collections::BTreeSet<u8> = old_cc.into_iter().collect();
+        numbers.extend(im.cc.iter().map(|e| e.cc));
+        for cc in numbers {
+            cmds.push(Command::SetCc { clip: clip.into(), cc, events: im.cc.iter().filter(|e| e.cc == cc).cloned().collect() });
+        }
+        cmds.push(Command::AddNotes { clip: clip.into(), notes });
+        let (out, rev) = self.apply(Command::Batch { cmds })?;
         Ok((out, rev, im))
     }
 
@@ -443,6 +456,19 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
+/// Lets the UI tell "wrong or missing token" apart from "daemon down".
+async fn auth_handler(
+    State(app): State<Arc<App>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    match app.authorize(peer, &headers, q.get("token").map(|s| s.as_str())) {
+        Ok(()) => (StatusCode::OK, "ok").into_response(),
+        Err(why) => (StatusCode::FORBIDDEN, why).into_response(),
+    }
+}
+
 async fn ws_handler(
     ws: WebSocketUpgrade,
     State(app): State<Arc<App>>,
@@ -457,17 +483,49 @@ async fn ws_handler(
     ws.on_upgrade(move |socket| client(socket, app, peer))
 }
 
+impl App {
+    /// Everything a client needs to be in sync, e.g. on connect or after lagging.
+    fn full_sync(&self) -> Vec<String> {
+        vec![self.state_msg(), self.transport_msg(), self.ai_msg(), self.song_msg(), self.patch_msg()]
+    }
+}
+
+/// Counts a client for as long as it is connected.
+struct ClientGuard(Arc<App>);
+impl ClientGuard {
+    fn new(app: Arc<App>) -> Self {
+        app.clients.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        app.broadcast(app.transport_msg());
+        ClientGuard(app)
+    }
+}
+impl Drop for ClientGuard {
+    fn drop(&mut self) {
+        self.0.clients.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        self.0.broadcast(self.0.transport_msg());
+    }
+}
+
+/// Pings keep idle connections (e.g. over a VPN or proxy) from being dropped.
+const KEEPALIVE: Duration = Duration::from_secs(20);
+
 async fn client(mut socket: WebSocket, app: Arc<App>, peer: SocketAddr) {
     tracing::info!("client connected: {peer}");
     let mut rx = app.tx.subscribe();
+    let _guard = ClientGuard::new(app.clone());
     let hello = json!({"type":"hello","ppq":crate::model::PPQ,"version":env!("CARGO_PKG_VERSION")}).to_string();
-    for m in [hello, app.state_msg(), app.transport_msg(), app.ai_msg(), app.song_msg(), app.patch_msg()] {
+    for m in std::iter::once(hello).chain(app.full_sync()) {
         if socket.send(Message::Text(m.into())).await.is_err() {
             return;
         }
     }
+    let mut ping = tokio::time::interval(KEEPALIVE);
+    ping.tick().await;
     loop {
         tokio::select! {
+            _ = ping.tick() => {
+                if socket.send(Message::Ping(Vec::new().into())).await.is_err() { break }
+            }
             incoming = socket.recv() => {
                 let Some(Ok(msg)) = incoming else { break };
                 let text = match msg {
@@ -489,9 +547,14 @@ async fn client(mut socket: WebSocket, app: Arc<App>, peer: SocketAddr) {
             out = rx.recv() => {
                 match out {
                     Ok(m) => if socket.send(Message::Text(m.to_string().into())).await.is_err() { break },
-                    // Too slow to keep up: resync with the full state.
-                    Err(broadcast::error::RecvError::Lagged(_)) => {
-                        if socket.send(Message::Text(app.state_msg().into())).await.is_err() { break }
+                    // Too slow to keep up: skip what was missed and resync everything.
+                    Err(broadcast::error::RecvError::Lagged(n)) => {
+                        tracing::info!("client {peer} lagged {n} messages; resyncing");
+                        let mut ok = true;
+                        for m in app.full_sync() {
+                            if socket.send(Message::Text(m.into())).await.is_err() { ok = false; break }
+                        }
+                        if !ok { break }
                     }
                     Err(broadcast::error::RecvError::Closed) => break,
                 }
@@ -502,8 +565,10 @@ async fn client(mut socket: WebSocket, app: Arc<App>, peer: SocketAddr) {
 }
 
 pub async fn serve(cfg: Config, backend: Arc<dyn MidiBackend>) -> anyhow::Result<()> {
-    if !cfg.bind.ip().is_loopback() && cfg.token.is_none() {
-        anyhow::bail!("binding to {} requires --token (or TAKT_TOKEN)", cfg.bind);
+    for b in std::iter::once(&cfg.bind).chain(&cfg.extra_binds) {
+        if !b.ip().is_loopback() && cfg.token.is_none() {
+            anyhow::bail!("binding to {b} requires --token (or TAKT_TOKEN)");
+        }
     }
     let name = cfg.project_dir.file_name().and_then(|n| n.to_str()).unwrap_or("untitled").to_string();
     let project = store::load_or_create(&cfg.project_dir, &name)?;
@@ -540,6 +605,7 @@ pub async fn serve(cfg: Config, backend: Arc<dyn MidiBackend>) -> anyhow::Result
         song: Mutex::default(),
         patch_ai: Mutex::default(),
         patch_sent: Mutex::default(),
+        clients: Default::default(),
     });
     // Recall: every routed FM track gets its voice on load.
     app.sync_patches(None);
@@ -594,15 +660,30 @@ pub async fn serve(cfg: Config, backend: Arc<dyn MidiBackend>) -> anyhow::Result
     }
     let router = Router::new()
         .route("/ws", get(ws_handler))
+        .route("/api/auth", get(auth_handler))
         .fallback_service(ServeDir::new(&cfg.ui_dir))
         .with_state(app.clone());
-    let listener = tokio::net::TcpListener::bind(cfg.bind).await?;
-    tracing::info!("listening on http://{}", cfg.bind);
-    axum::serve(listener, router.into_make_service_with_connect_info::<SocketAddr>())
-        .with_graceful_shutdown(async {
-            let _ = tokio::signal::ctrl_c().await;
-        })
-        .await?;
+    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    tokio::spawn(async move {
+        let _ = tokio::signal::ctrl_c().await;
+        let _ = stop_tx.send(true);
+    });
+    let mut servers = vec![];
+    for b in std::iter::once(cfg.bind).chain(cfg.extra_binds.iter().copied()) {
+        let listener = tokio::net::TcpListener::bind(b).await.with_context(|| format!("listen on {b}"))?;
+        tracing::info!("listening on http://{b}");
+        let mut stop = stop_rx.clone();
+        servers.push(tokio::spawn(
+            axum::serve(listener, router.clone().into_make_service_with_connect_info::<SocketAddr>())
+                .with_graceful_shutdown(async move {
+                    let _ = stop.wait_for(|s| *s).await;
+                })
+                .into_future(),
+        ));
+    }
+    for s in servers {
+        s.await??;
+    }
     app.commit_take();
     app.player.stop();
     app.save_now().await?;
@@ -639,6 +720,7 @@ mod tests {
             song: Mutex::default(),
             patch_ai: Mutex::default(),
             patch_sent: Mutex::default(),
+            clients: Default::default(),
         }
     }
 
@@ -733,7 +815,7 @@ mod tests {
         base.dir = dir.path().to_path_buf();
         base.ai = Some(mock.clone());
         let a = Arc::new(base);
-        let note = Note { id: 0, pitch: 60, start: 0, length: 240, velocity: 100, muted: false };
+        let note = Note { id: 0, pitch: 60, start: 0, length: 240, velocity: 100, muted: false, chance: 100 };
         a.apply(Command::AddNotes { clip: "clip-1".into(), notes: vec![note] }).unwrap();
 
         let req: AiRequest = serde_json::from_value(json!({"clip": "clip-1", "action": "vary"})).unwrap();
@@ -921,13 +1003,13 @@ mod tests {
     #[tokio::test]
     async fn import_replaces_clip_in_one_undo_step() {
         let a = Arc::new(app(None));
-        let note = Note { id: 0, pitch: 50, start: 0, length: 100, velocity: 100, muted: false };
+        let note = Note { id: 0, pitch: 50, start: 0, length: 100, velocity: 100, muted: false, chance: 100 };
         a.apply(Command::AddNotes { clip: "clip-1".into(), notes: vec![note] }).unwrap();
         let bytes = {
             let mut p = Project::new("x");
             let c = p.clips.get_mut("clip-1").unwrap();
             c.length_ticks = PPQ * 4 * 2;
-            c.notes = vec![Note { id: 1, pitch: 62, start: 4000, length: 240, velocity: 90, muted: false }];
+            c.notes = vec![Note { id: 1, pitch: 62, start: 4000, length: 240, velocity: 90, muted: false, chance: 100 }];
             smf::export(&p, None, None, false).unwrap()
         };
         let reply = a

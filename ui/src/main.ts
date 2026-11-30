@@ -4,7 +4,8 @@ import { PatchPanel } from "./patch.ts";
 import { PL_SNAPS, clipPlayhead, nextClipId, sanitizeId } from "./arrange.ts";
 import { audition } from "./audition.ts";
 import { BAR, KEYS, SCALES, SNAPS, outOfRange, voiceOverflow } from "./music.ts";
-import { PianoRoll, type Tool } from "./pianoroll.ts";
+import { PianoRoll, type Lane, type Tool } from "./pianoroll.ts";
+import * as gen from "./tools.ts";
 import { Playlist } from "./playlist.ts";
 import {
   Client,
@@ -35,6 +36,8 @@ let playFrom = Number(localStorage.getItem("takt.playFrom")) || 0;
 let plGrid = Number(localStorage.getItem("takt.pl-snap")) || BAR;
 /** Which editor gets Delete, Ctrl+A, Esc and friends. */
 let pane: "roll" | "playlist" = "roll";
+/** What the lane under the piano roll shows. */
+let lane: Lane = { kind: "velocity" };
 
 function track(): Track | null {
   const tracks = state?.project.tracks ?? [];
@@ -101,12 +104,12 @@ const client = new Client({
     inputs = p.inputs;
     render();
   },
-  connection(up) {
+  connection(up, why) {
     $("conn").classList.toggle("up", up);
     if (up) {
       focused = null;
       client.requestPorts();
-    } else setStatus("daemon disconnected, retrying...", true);
+    } else setStatus(why ?? "daemon disconnected, retrying...", true);
   },
   error(msg) {
     setStatus(msg, true);
@@ -154,6 +157,7 @@ const roll: PianoRoll = new PianoRoll($<HTMLCanvasElement>("roll"), {
     const c = clip();
     return c ? ai.previewNotes(c.clip) : null;
   },
+  lane: (): Lane => lane,
 });
 
 function selectTrack(id: string) {
@@ -183,9 +187,10 @@ const ai: AiPanel = new AiPanel({
 $("roll").addEventListener("pointerup", () => ai.render());
 $("roll").addEventListener("pointerdown", () => (pane = "roll"));
 
-function updateTrack(patch: Partial<Track>) {
+/** Change only these fields, so another client's edit to other fields survives. */
+function updateTrack(patch: Partial<Omit<Track, "id">>) {
   const t = track();
-  if (t) send({ op: "updateTrack", track: { ...t, ...patch } });
+  if (t) send({ op: "editTrack", id: t.id, ...patch });
 }
 
 function setPlayFrom(tick: number) {
@@ -205,7 +210,7 @@ const playlist: Playlist = new Playlist($<HTMLCanvasElement>("playlist"), {
     if (tid !== track()?.id) selectTrack(tid);
   },
   selectTrack,
-  updateTrack: (t) => send({ op: "updateTrack", track: t }),
+  editTrack: (id, patch) => send({ op: "editTrack", id, ...patch }),
   grid: () => plGrid,
   songPos: () => (transport?.playing && transport.song ? transport.pos : null),
   playFrom: () => playFrom,
@@ -446,7 +451,7 @@ $<HTMLSelectElement>("device").onchange = (e) => {
 $<HTMLSelectElement>("port").onchange = (e) => {
   const port = (e.target as HTMLSelectElement).value;
   const old = track()?.port ?? "";
-  const cmds: Command[] = [{ op: "updateTrack", track: { ...track()!, port } }];
+  const cmds: Command[] = [{ op: "editTrack", id: track()!.id, port }];
   // Keep the clock setting attached to the track's port.
   const clockOut = state?.project.clockOut ?? [];
   if (old && clockOut.includes(old)) {
@@ -544,6 +549,8 @@ $("exportall").onclick = () => void exportMid(undefined, songMode);
 
 function render() {
   if (!state) return;
+  renderLane();
+  renderGen();
   const p = state.project;
   const t = track();
   const c = clip();
@@ -640,7 +647,174 @@ function renderTransport() {
   const where = t?.port ? `${t.port} ch ${t.channel}` : "no port: pick one to hear hardware";
   const inp = input?.port ? ` | in: ${input.port}${input.armed ? " (rec)" : ""}` : "";
   const jit = j && j.events ? ` | late p99 ${(j.p99Us / 1000).toFixed(2)} ms` : "";
-  el.textContent = `${state?.project.name ?? ""} | ${where}${inp}${jit}`;
+  const others = (transport?.clients ?? 1) > 1 ? ` | ${transport!.clients} clients connected` : "";
+  el.textContent = `${state?.project.name ?? ""} | ${where}${inp}${jit}${others}`;
+}
+
+// ---- lane: velocity, chance or a CC ----
+
+/** Common controllers offered on every device, after the device's own. */
+const COMMON_CC: [number, string][] = [
+  [1, "Mod wheel"],
+  [7, "Volume"],
+  [10, "Pan"],
+  [11, "Expression"],
+  [64, "Sustain"],
+  [71, "Resonance"],
+  [74, "Cutoff"],
+];
+
+function laneOptions(): [string, string][] {
+  const d = device();
+  const seen = new Set<number>();
+  const ccs: [string, string][] = [];
+  const custom: number[] = JSON.parse(localStorage.getItem("takt.lane-ccs") ?? "[]");
+  const inClip = (clip()?.cc ?? []).map((e) => e.cc);
+  const add = (n: number, name: string) => {
+    if (seen.has(n) || n < 0 || n > 119) return;
+    seen.add(n);
+    ccs.push([`cc:${n}`, `CC ${n} ${name}`]);
+  };
+  for (const c of d?.cc ?? []) add(c.cc, c.name);
+  for (const [n, name] of COMMON_CC) add(n, name);
+  for (const n of inClip) add(n, "(in clip)");
+  for (const n of custom) add(n, "");
+  return [["velocity", "Velocity"], ["chance", "Chance %"], ...ccs, ["other", "Other CC..."]];
+}
+
+function laneValue(): string {
+  return lane.kind === "cc" ? `cc:${lane.cc}` : lane.kind;
+}
+
+function setLane(v: string) {
+  if (v === "other") {
+    const n = Number(prompt("Controller number (0-119)", "74"));
+    if (!Number.isInteger(n) || n < 0 || n > 119) {
+      renderLane();
+      return;
+    }
+    const custom: number[] = JSON.parse(localStorage.getItem("takt.lane-ccs") ?? "[]");
+    if (!custom.includes(n)) localStorage.setItem("takt.lane-ccs", JSON.stringify([...custom, n]));
+    v = `cc:${n}`;
+  }
+  if (v.startsWith("cc:")) {
+    const n = Number(v.slice(3));
+    const label = laneOptions().find(([x]) => x === v)?.[1] ?? `CC ${n}`;
+    lane = { kind: "cc", cc: n, name: label.replace(/^CC \d+ ?/, "") };
+  } else lane = v === "chance" ? { kind: "chance" } : { kind: "velocity" };
+  localStorage.setItem("takt.lane", v);
+  renderLane();
+  roll.invalidate();
+}
+
+function renderLane() {
+  const opts = laneOptions();
+  if (lane.kind === "cc" && !lane.name) {
+    const cc = lane.cc;
+    lane = { ...lane, name: opts.find(([v]) => v === `cc:${cc}`)?.[1].replace(/^CC \d+ ?/, "") ?? "" };
+  }
+  fillSelect($("lane"), opts, laneValue());
+}
+$<HTMLSelectElement>("lane").onchange = (e) => setLane((e.target as HTMLSelectElement).value);
+
+// ---- offline tools ----
+
+function toggleGen(open?: boolean) {
+  const el = $("gen");
+  el.hidden = open == null ? !el.hidden : !open;
+  localStorage.setItem("takt.gen-open", el.hidden ? "0" : "1");
+  $("gen-toggle").classList.toggle("on", !el.hidden);
+  renderGen();
+}
+$("gen-toggle").onclick = () => toggleGen();
+fillSelect($("gen-chord"), gen.CHORDS.map((c) => [c.id, c.label]), "triad");
+const num = (id: string) => Number($<HTMLInputElement>(id).value);
+
+function renderGen() {
+  if ($("gen").hidden) return;
+  const c = clip();
+  const sel = roll.selection.size;
+  $("gen-scope").textContent = c ? (sel ? `${sel} selected` : `whole clip (${c.notes.length})`) : "";
+  $("gen-e-preview").textContent = gen.euclid(num("gen-e-k"), num("gen-e-n"), num("gen-e-r")).map((x) => (x ? "x" : ".")).join("");
+}
+for (const id of ["gen-e-k", "gen-e-n", "gen-e-r"]) $(id).addEventListener("input", renderGen);
+
+async function runGen(kind: string) {
+  const c = clip();
+  if (!c) return;
+  const targets = roll.selection.size ? c.notes.filter((n) => roll.selection.has(n.id)) : c.notes;
+  const lock = { key: c.key, scale: c.scale, lock: $<HTMLInputElement>("scalelock").checked };
+  const len = c.lengthTicks;
+  let edit: gen.Edit;
+  switch (kind) {
+    case "transpose": {
+      const moved = targets.map((n) => ({ ...n, pitch: n.pitch + num("gen-semis") }));
+      if (moved.some((n) => n.pitch < 0 || n.pitch > 127)) return setStatus("that would move notes out of 0-127", true);
+      edit = { update: moved, add: [], remove: [] };
+      break;
+    }
+    case "invert":
+      edit = gen.invert(targets, lock);
+      break;
+    case "retrograde":
+      edit = gen.retrograde(targets);
+      break;
+    case "rotate":
+      edit = gen.rotate(targets, num("gen-rotate") * gridTicks, len);
+      break;
+    case "humanize":
+      edit = gen.humanize(targets, num("gen-hum-t"), num("gen-hum-v"), len, (Date.now() & 0xffff) + 1);
+      break;
+    case "strum":
+      edit = gen.strum(targets, num("gen-strum"), $<HTMLInputElement>("gen-strum-down").checked, len);
+      break;
+    case "chord":
+      edit = gen.chordStamp(targets, $<HTMLSelectElement>("gen-chord").value, c.key, c.scale);
+      break;
+    case "chance":
+      edit = gen.setChance(targets, num("gen-chance"));
+      break;
+    case "euclid":
+      edit = gen.euclidNotes(
+        { pulses: num("gen-e-k"), steps: num("gen-e-n"), rotation: num("gen-e-r"), step: gridTicks, pitch: num("gen-e-p"), velocity: 110, gate: num("gen-e-g") },
+        len,
+      );
+      break;
+    case "random":
+      edit = gen.randomNotes(
+        { density: num("gen-r-d"), lo: num("gen-r-lo"), hi: num("gen-r-hi"), step: gridTicks, key: c.key, scale: c.scale, seed: num("gen-r-s"), gate: num("gen-r-g") },
+        len,
+      );
+      // Next press gives a new take.
+      $<HTMLInputElement>("gen-r-s").value = String(num("gen-r-s") + 1);
+      break;
+    default:
+      return;
+  }
+  const cmds: Command[] = [];
+  if (edit.remove.length) cmds.push({ op: "deleteNotes", clip: c.clip, ids: edit.remove });
+  if (edit.update.length) cmds.push({ op: "updateNotes", clip: c.clip, notes: edit.update });
+  if (edit.add.length) cmds.push({ op: "addNotes", clip: c.clip, notes: edit.add });
+  if (!cmds.length) return setStatus("nothing to change", true);
+  const ack = await send({ op: "batch", cmds });
+  if (ack.ok) {
+    if (edit.add.length && ack.ids) {
+      roll.selection = new Set(ack.ids);
+      roll.invalidate();
+    }
+    setStatus(`${kind}: ${edit.update.length ? `${edit.update.length} changed` : ""}${edit.update.length && edit.add.length ? ", " : ""}${edit.add.length ? `${edit.add.length} added` : ""} (Ctrl+Z undoes it)`);
+    renderGen();
+  }
+}
+for (const b of document.querySelectorAll<HTMLButtonElement>("#gen button[data-gen]")) b.onclick = () => void runGen(b.dataset.gen!);
+$("roll").addEventListener("pointerup", renderGen);
+
+{
+  const saved = localStorage.getItem("takt.lane");
+  if (saved && saved !== "other") {
+    lane = saved.startsWith("cc:") ? { kind: "cc", cc: Number(saved.slice(3)), name: "" } : saved === "chance" ? { kind: "chance" } : { kind: "velocity" };
+  }
+  if (localStorage.getItem("takt.gen-open") === "1") toggleGen(true);
 }
 
 // ---- keyboard ----
@@ -677,6 +851,7 @@ window.addEventListener("keydown", (e) => {
   else if (!ctrl && k === "g") toggle("ghosts");
   else if (!ctrl && k === "a" && ai.available) ai.toggle();
   else if (!ctrl && k === "v" && patchPanel.applies) patchPanel.toggle();
+  else if (!ctrl && k === "o") toggleGen();
   else handled = false;
   if (handled) e.preventDefault();
   // Ctrl+A, Esc and Delete change the selection the AI panel works on.

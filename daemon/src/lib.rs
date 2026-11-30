@@ -20,3 +20,4 @@ pub mod patch;
 pub mod song;
 pub mod smf;
 pub mod store;
+pub mod tailscale;

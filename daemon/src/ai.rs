@@ -414,7 +414,7 @@ pub fn shape_generated(raw: &[RawNote], plan: &Plan, target: &Clip) -> Vec<Note>
             start: r.start as u32,
             length: r.length.clamp(1, len as i64) as u32,
             velocity: r.velocity.clamp(1, 127) as u8,
-            muted: false,
+            muted: false, chance: 100,
         })
         .filter(|n| !locks.bars.contains(&bar_of(n.start)))
         .collect();
@@ -497,7 +497,7 @@ mod tests {
     use super::*;
 
     fn n(id: u64, pitch: u8, start: u32, length: u32) -> Note {
-        Note { id, pitch, start, length, velocity: 100, muted: false }
+        Note { id, pitch, start, length, velocity: 100, muted: false, chance: 100 }
     }
     fn raw(pitch: i64, start: i64, length: i64) -> RawNote {
         RawNote { pitch, start, length, velocity: 90 }

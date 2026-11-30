@@ -18,6 +18,16 @@ pub struct Note {
     /// Muted notes stay in the clip but do not play.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub muted: bool,
+    /// Percent chance (1-100) the note plays each time the clip comes round.
+    #[serde(default = "always", skip_serializing_if = "is_always")]
+    pub chance: u8,
+}
+
+fn always() -> u8 {
+    100
+}
+fn is_always(c: &u8) -> bool {
+    *c >= 100
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -283,6 +293,19 @@ pub fn valid_id(id: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
 }
 
+pub fn validate_cc(e: &CcEvent, clip_len: u32) -> Result<(), String> {
+    if e.cc >= 120 {
+        return Err(format!("CC {} is a channel mode message", e.cc));
+    }
+    if e.value > 127 {
+        return Err(format!("CC value {} out of range", e.value));
+    }
+    if e.tick >= clip_len {
+        return Err(format!("CC tick {} beyond clip length {clip_len}", e.tick));
+    }
+    Ok(())
+}
+
 pub fn validate_note(n: &Note, clip_len: u32) -> Result<(), String> {
     if n.pitch > 127 {
         return Err(format!("pitch {} out of range", n.pitch));
@@ -292,6 +315,9 @@ pub fn validate_note(n: &Note, clip_len: u32) -> Result<(), String> {
     }
     if n.length == 0 {
         return Err("note length must be > 0".into());
+    }
+    if n.chance == 0 || n.chance > 100 {
+        return Err(format!("chance {} out of range 1-100", n.chance));
     }
     if n.start >= clip_len {
         return Err(format!("note start {} beyond clip length {}", n.start, clip_len));

@@ -34,6 +34,7 @@
         <select id="scale" title="Scale"></select>
         <label title="Scale lock: new and moved notes stay in key; Ctrl+Up/Down moves by scale steps (L)"><input id="scalelock" type="checkbox" /> Lock</label>
         <label title="Show other tracks' notes (G)"><input id="ghosts" type="checkbox" checked /> Ghosts</label>
+        <label title="What the lane under the notes shows: velocity, how often notes play, or a controller (CC)">Lane <select id="lane"></select></label>
       </div>
 
       <div class="group">
@@ -41,6 +42,7 @@
         <button id="redo" title="Redo (Ctrl+Y)">Redo</button>
         <button id="quantize" title="Quantize selection, or all notes (Ctrl+Q)">Quantize</button>
         <button id="fit" title="Fold notes into the device's range and trim them to its voice count">Fit to device</button>
+        <button id="gen-toggle" title="Offline tools: transform the selection or generate notes (O)">Tools</button>
       </div>
 
       <div class="group">
@@ -99,6 +101,67 @@
       <div id="split" title="Drag to resize"></div>
       <section id="editor">
       <canvas id="roll"></canvas>
+      <aside id="gen" hidden>
+        <div class="ai-head"><b>Tools</b><span id="gen-scope" class="dim"></span></div>
+        <div class="dim">Work on the selected notes, or the whole clip when nothing is selected. Each is one undo step.</div>
+        <fieldset>
+          <legend>Transform</legend>
+          <div class="row">
+            <label title="Semitones">Transpose <input id="gen-semis" type="number" value="12" min="-48" max="48" /></label>
+            <button data-gen="transpose">Apply</button>
+          </div>
+          <div class="row"><button data-gen="invert" title="Mirror pitches around the middle of their range (in key when Lock is on)">Invert</button><button data-gen="retrograde" title="Play backwards">Retrograde</button></div>
+          <div class="row">
+            <label title="Grid steps; negative moves earlier. Notes wrap around the clip">Rotate <input id="gen-rotate" type="number" value="1" min="-64" max="64" /></label>
+            <button data-gen="rotate">Apply</button>
+          </div>
+          <div class="row">
+            <label title="Random timing offset, ticks (960 per beat)">Humanize ± <input id="gen-hum-t" type="number" value="20" min="0" max="240" /></label>
+            <label title="Random velocity offset">vel ± <input id="gen-hum-v" type="number" value="12" min="0" max="64" /></label>
+            <button data-gen="humanize">Apply</button>
+          </div>
+          <div class="row">
+            <label title="Ticks between chord notes">Strum <input id="gen-strum" type="number" value="30" min="1" max="480" /></label>
+            <label><input id="gen-strum-down" type="checkbox" /> Down</label>
+            <button data-gen="strum">Apply</button>
+          </div>
+          <div class="row">
+            <label>Chord <select id="gen-chord"></select></label>
+            <button data-gen="chord" title="Stack a chord on each note">Stamp</button>
+          </div>
+          <div class="row">
+            <label title="Per-step probability: how often each note plays as the clip loops">Chance % <input id="gen-chance" type="number" value="50" min="1" max="100" /></label>
+            <button data-gen="chance">Apply</button>
+          </div>
+        </fieldset>
+        <fieldset>
+          <legend>Euclidean rhythm</legend>
+          <div class="row">
+            <label>Hits <input id="gen-e-k" type="number" value="5" min="0" max="64" /></label>
+            <label>Steps <input id="gen-e-n" type="number" value="16" min="1" max="64" /></label>
+            <label>Rotate <input id="gen-e-r" type="number" value="0" min="-64" max="64" /></label>
+          </div>
+          <div class="row">
+            <label title="MIDI note (60 = middle C)">Note <input id="gen-e-p" type="number" value="36" min="0" max="127" /></label>
+            <label title="Step size: the snap grid">Gate <input id="gen-e-g" type="number" value="0.5" min="0.05" max="4" step="0.05" /></label>
+            <button data-gen="euclid" title="Add the rhythm over the clip, one step per snap grid">Add</button>
+          </div>
+          <div id="gen-e-preview" class="mono"></div>
+        </fieldset>
+        <fieldset>
+          <legend>Random in key</legend>
+          <div class="row">
+            <label>Low <input id="gen-r-lo" type="number" value="48" min="0" max="127" /></label>
+            <label>High <input id="gen-r-hi" type="number" value="72" min="0" max="127" /></label>
+            <label title="Chance of a note per step">Density <input id="gen-r-d" type="number" value="0.4" min="0.05" max="1" step="0.05" /></label>
+          </div>
+          <div class="row">
+            <label title="Length in steps">Gate <input id="gen-r-g" type="number" value="1" min="0.1" max="8" step="0.1" /></label>
+            <label title="Same seed, same notes">Seed <input id="gen-r-s" type="number" value="1" min="1" /></label>
+            <button data-gen="random" title="Add random notes in the clip's key, one chance per snap step">Add</button>
+          </div>
+        </fieldset>
+      </aside>
       <aside id="patch" hidden>
         <div class="ai-head"><b>Patch</b><span id="patch-track" class="dim"></span></div>
         <div class="row">

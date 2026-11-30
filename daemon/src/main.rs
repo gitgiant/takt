@@ -32,6 +32,10 @@ enum Cmd {
         /// Extra Host names to accept, e.g. a Tailscale machine name.
         #[arg(long)]
         allow_host: Vec<String>,
+        /// Also listen on this machine's Tailscale address, accept its MagicDNS
+        /// names, and require a token (generated and saved once if not given).
+        #[arg(long)]
+        tailscale: bool,
         /// Built UI directory.
         #[arg(long)]
         ui: Option<PathBuf>,
@@ -96,16 +100,36 @@ fn main() -> Result<()> {
         bind: "127.0.0.1:7878".parse()?,
         token: std::env::var("TAKT_TOKEN").ok(),
         allow_host: vec![],
+        tailscale: false,
         ui: None,
         ai_model: std::env::var("TAKT_AI_MODEL").unwrap_or_else(|_| "claude-opus-5-5".into()),
         ai_fast_model: std::env::var("TAKT_AI_FAST_MODEL").unwrap_or_else(|_| "claude-haiku-5-5".into()),
     }) {
-        Cmd::Serve { project, bind, token, allow_host, ui, ai_model, ai_fast_model } => {
+        Cmd::Serve { project, bind, mut token, mut allow_host, tailscale, ui, ai_model, ai_fast_model } => {
             let ui_dir = ui.unwrap_or_else(default_ui_dir);
+            let mut extra_binds = vec![];
+            if tailscale {
+                let net = taktd::tailscale::discover()?;
+                let token = match &token {
+                    Some(t) => t.clone(),
+                    None => {
+                        let (t, path) = taktd::tailscale::load_or_create_token()?;
+                        println!("token saved in {} (delete it to make a new one)", path.display());
+                        token = Some(t.clone());
+                        t
+                    }
+                };
+                if !bind.ip().is_unspecified() {
+                    extra_binds.push(std::net::SocketAddr::new(net.ip, bind.port()));
+                }
+                allow_host.extend(net.hosts());
+                let host = if net.dns_name.is_empty() { net.ip.to_string() } else { net.dns_name.clone() };
+                println!("Tailscale: open http://{host}:{}/?token={token} on another device in your tailnet", bind.port());
+            }
             let rt = tokio::runtime::Runtime::new()?;
             let ai = taktd::ai::Config { model: ai_model, fast_model: ai_fast_model };
             rt.block_on(server::serve(
-                server::Config { project_dir: project, bind, token, allow_hosts: allow_host, ui_dir, ai },
+                server::Config { project_dir: project, bind, extra_binds, token, allow_hosts: allow_host, ui_dir, ai },
                 backend,
             ))
         }
@@ -163,7 +187,7 @@ fn pulse_clip(step: u32, len: u32, pitch: u8) -> Clip {
         scale: "major".into(),
         bpm: 120.0,
         notes: (0..len / step)
-            .map(|i| Note { id: i as u64 + 1, pitch, start: i * step, length: step / 2, velocity: 100, muted: false })
+            .map(|i| Note { id: i as u64 + 1, pitch, start: i * step, length: step / 2, velocity: 100, muted: false, chance: 100 })
             .collect(),
         cc: vec![],
     }

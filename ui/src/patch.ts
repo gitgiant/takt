@@ -284,7 +284,7 @@ export class PatchPanel {
   private async assign(id: string | undefined) {
     const t = this.host.track();
     if (!t) return;
-    await this.host.client.cmd({ op: "updateTrack", track: { ...t, patch: id } });
+    await this.host.client.cmd({ op: "editTrack", id: t.id, patch: id ?? "" });
   }
 
   private async create(voice: Voice, name: string) {
@@ -296,7 +296,7 @@ export class PatchPanel {
       op: "batch",
       cmds: [
         { op: "setPatch", patch: { id, voice } },
-        { op: "updateTrack", track: { ...t, patch: id } },
+        { op: "editTrack", id: t.id, patch: id },
       ],
     });
     if (ack.ok) this.host.status(`patch "${voice.name}" on ${t.name}${t.port ? "" : " (no port: it is sent once the track has one)"}`);

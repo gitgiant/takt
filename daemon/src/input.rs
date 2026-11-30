@@ -61,7 +61,7 @@ impl Take {
             let len = self.clip_len as f64;
             let local = (start.max(0.0) % len) as u32;
             let length = (end - start).round().clamp(1.0, len) as u32;
-            self.notes.push(Note { id: 0, pitch, start: local.min(self.clip_len - 1), length, velocity, muted: false });
+            self.notes.push(Note { id: 0, pitch, start: local.min(self.clip_len - 1), length, velocity, muted: false, chance: 100 });
         }
     }
 }

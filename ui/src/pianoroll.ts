@@ -2,7 +2,7 @@
 // as an overlay and sent to the daemon on mouse-up; the overlay is dropped
 // once the daemon's state reaches the revision that applied the edit.
 
-import { PPQ, type Ack, type Clip, type Command, type Device, type NewNote, type Note } from "./protocol.ts";
+import { PPQ, type Ack, type CcEvent, type Clip, type Command, type Device, type NewNote, type Note } from "./protocol.ts";
 import {
   BAR,
   clampPitch,
@@ -27,6 +27,9 @@ import {
 
 export type Tool = "draw" | "paint" | "select" | "slice" | "mute" | "delete";
 
+/** What the lane under the notes shows and edits. */
+export type Lane = { kind: "velocity" } | { kind: "chance" } | { kind: "cc"; cc: number; name: string };
+
 export interface RollHost {
   clip(): Clip | null;
   send(cmd: Command): Promise<Ack>;
@@ -45,6 +48,7 @@ export interface RollHost {
   take(): Note[] | null;
   /** The previewed AI candidate: the clip as it would be after keeping. */
   candidate(): Note[] | null;
+  lane(): Lane;
 }
 
 const KEYS_W = 64;
@@ -96,7 +100,8 @@ type Drag =
   | { kind: "lasso"; pts: [number, number][]; additive: boolean }
   | { kind: "paint"; added: NewNote[]; pitch: number }
   | { kind: "erase"; ids: Set<number> }
-  | { kind: "velocity"; changes: Map<number, number> }
+  | { kind: "velocity"; field: "velocity" | "chance"; changes: Map<number, number> }
+  | { kind: "cc"; cc: number; erase: boolean; points: Map<number, number>; last: number | null; lastV: number }
   | { kind: "pan"; x: number; y: number; scrollX: number; topPitch: number };
 
 export class PianoRoll {
@@ -110,6 +115,8 @@ export class PianoRoll {
   selection = new Set<number>();
   lastLength = PPQ / 4;
   private drag: Drag | null = null;
+  /** A CC lane write in flight, shown until the daemon has it. */
+  private ccPending: { clip: string; cc: number; events: CcEvent[] } | null = null;
   private overlay: Overlay | null = null;
   private overlayRev = Infinity; // drop overlay when state rev >= this
   private dirty = true;
@@ -215,7 +222,7 @@ export class PianoRoll {
     } else if (d?.kind === "erase") {
       notes = notes.filter((n) => !d.ids.has(n.id));
     } else if (d?.kind === "velocity") {
-      notes = notes.map((n) => (d.changes.has(n.id) ? { ...n, velocity: d.changes.get(n.id)! } : n));
+      notes = notes.map((n) => (d.changes.has(n.id) ? { ...n, [d.field]: d.changes.get(n.id)! } : n));
     }
     return notes;
   }
@@ -355,10 +362,16 @@ export class PianoRoll {
       this.host.audition(this.yToPitch(y), 100);
       return;
     }
-    // Velocity lane.
+    // Lane: velocity, chance or a CC.
     if (y >= this.gridBottom) {
-      this.drag = { kind: "velocity", changes: new Map() };
-      this.velocityAt(x, y);
+      const lane = this.host.lane();
+      if (lane.kind === "cc") {
+        this.drag = { kind: "cc", cc: lane.cc, erase: e.button === 2, points: new Map(), last: null, lastV: 0 };
+        this.ccAt(x, y);
+      } else {
+        this.drag = { kind: "velocity", field: lane.kind, changes: new Map() };
+        this.velocityAt(x, y);
+      }
       return;
     }
     if (y < RULER_H) return;
@@ -542,6 +555,9 @@ export class PianoRoll {
       case "velocity":
         this.velocityAt(x, y);
         break;
+      case "cc":
+        this.ccAt(x, y);
+        break;
     }
     this.dirty = true;
   }
@@ -600,9 +616,20 @@ export class PianoRoll {
         const byId = new Map((this.host.clip()?.notes ?? []).map((n) => [n.id, n]));
         const notes = [...d.changes].flatMap(([id, v]) => {
           const n = byId.get(id);
-          return n ? [{ ...n, velocity: v }] : [];
+          return n ? [{ ...n, [d.field]: v }] : [];
         });
         this.updateNotes(notes);
+        break;
+      }
+      case "cc": {
+        const clip = this.host.clip();
+        if (!clip || !d.points.size) break;
+        const events = this.ccShown(clip, d.cc);
+        this.ccPending = { clip: clip.clip, cc: d.cc, events };
+        void this.host.send({ op: "setCc", clip: clip.clip, cc: d.cc, events }).then(() => {
+          this.ccPending = null;
+          this.dirty = true;
+        });
         break;
       }
       case "pan":
@@ -611,10 +638,47 @@ export class PianoRoll {
     this.dirty = true;
   }
 
+  /** Lane value at height `y`, 0-1. */
+  private laneFrac(y: number) {
+    return Math.max(0, Math.min(1, (this.h - 4 - y) / (VEL_H - 12)));
+  }
+
+  /** Draw (or with the right button, erase) CC points on the grid along the drag. */
+  private ccAt(x: number, y: number) {
+    const d = this.drag;
+    const clip = this.host.clip();
+    if (d?.kind !== "cc" || !clip) return;
+    const grid = Math.max(PPQ / 16, this.host.grid());
+    const t = Math.max(0, Math.min(clip.lengthTicks - 1, snapFloor(this.xToTick(x), grid)));
+    const v = Math.round(this.laneFrac(y) * 127);
+    // Fill the steps skipped by a fast drag, ramping between the two values.
+    const from = d.last ?? t;
+    const [a, b] = from <= t ? [from, t] : [t, from];
+    for (let s = a; s <= b; s += grid) {
+      const f = b === a ? 1 : (s - from) / (t - from);
+      d.points.set(s, d.erase ? -1 : Math.round(d.last == null ? v : d.lastV + (v - d.lastV) * f));
+    }
+    d.last = t;
+    d.lastV = v;
+  }
+
+  /** CC events for `cc` as shown: the clip's, a pending write, or the drag on top. */
+  private ccShown(clip: Clip, cc: number): CcEvent[] {
+    const base = this.ccPending?.clip === clip.clip && this.ccPending.cc === cc ? this.ccPending.events : clip.cc.filter((e) => e.cc === cc);
+    const d = this.drag;
+    if (d?.kind !== "cc" || d.cc !== cc) return base;
+    const m = new Map(base.map((e) => [e.tick, e.value]));
+    for (const [t, v] of d.points) {
+      if (v < 0) m.delete(t);
+      else m.set(t, v);
+    }
+    return [...m].sort((p, q) => p[0] - q[0]).map(([tick, value]) => ({ cc, tick, value }));
+  }
+
   private velocityAt(x: number, y: number) {
     const d = this.drag;
     if (d?.kind !== "velocity") return;
-    const v = clampVel(((this.h - 4 - y) / (VEL_H - 12)) * 127);
+    const v = d.field === "chance" ? Math.max(1, Math.round(this.laneFrac(y) * 100)) : clampVel(this.laneFrac(y) * 127);
     const clip = this.host.clip();
     if (!clip) return;
     const near = clip.notes.filter((n) => Math.abs(this.tickToX(n.start) - x) <= 4);
@@ -710,7 +774,8 @@ export class PianoRoll {
       if (x1 < KEYS_W || x0 > w || n.pitch > this.topPitch || n.pitch < bottomPitch) continue;
       const y = this.pitchToY(n.pitch);
       const sel = this.selection.has(n.id) || n.id <= -100;
-      ctx.globalAlpha = (0.55 + (n.velocity / 127) * 0.45) * dim;
+      // Notes that only sometimes play are fainter.
+      ctx.globalAlpha = (0.55 + (n.velocity / 127) * 0.45) * dim * (0.35 + 0.65 * ((n.chance ?? 100) / 100));
       ctx.fillStyle = n.muted ? C.noteMuted : sel ? C.noteSel : C.note;
       ctx.fillRect(x0 + 0.5, y + 0.5, Math.max(2, x1 - x0 - 1), this.keyH - 1);
       ctx.globalAlpha = dim;
@@ -834,10 +899,18 @@ export class PianoRoll {
       ctx.fillStyle = C.beyond;
       ctx.fillRect(Math.max(KEYS_W, endX), top, w - endX, VEL_H);
     }
+    const lane = this.host.lane();
+    if (lane.kind === "cc") {
+      this.drawCc(clip, lane.cc, top);
+      ctx.restore();
+      this.laneLabel(`CC ${lane.cc} ${lane.name}`, top);
+      return;
+    }
+    const chance = lane.kind === "chance";
     for (const n of notes) {
       const x = this.tickToX(n.start);
       if (x < KEYS_W - 4 || x > w) continue;
-      const bh = (n.velocity / 127) * (VEL_H - 12);
+      const bh = chance ? ((n.chance ?? 100) / 100) * (VEL_H - 12) : (n.velocity / 127) * (VEL_H - 12);
       const sel = this.selection.has(n.id) || n.id <= -100;
       ctx.fillStyle = n.muted ? C.noteMuted : sel ? C.noteSel : C.note;
       ctx.fillRect(x, h - 4 - bh, 2, bh);
@@ -846,10 +919,66 @@ export class PianoRoll {
       ctx.fill();
     }
     ctx.restore();
+    this.laneLabel(chance ? "Chance %" : "Velocity", top);
+  }
+
+  private laneLabel(text: string, top: number) {
+    const { ctx } = this;
     ctx.fillStyle = C.dim;
     ctx.font = "11px system-ui, sans-serif";
     ctx.textBaseline = "top";
-    ctx.fillText("Velocity", 8, top + 8);
+    let line = "";
+    let y = top + 8;
+    // Wrap into the keyboard column.
+    for (const word of text.split(" ")) {
+      if (ctx.measureText(`${line} ${word}`).width > KEYS_W - 12 && line) {
+        ctx.fillText(line, 8, y);
+        y += 13;
+        line = word;
+      } else line = line ? `${line} ${word}` : word;
+    }
+    ctx.fillText(line, 8, y);
+  }
+
+  /** A CC lane: values hold until the next point, looping like the clip. */
+  private drawCc(clip: Clip, cc: number, top: number) {
+    const { ctx, w, h } = this;
+    const events = this.ccShown(clip, cc);
+    const yOf = (v: number) => h - 4 - (v / 127) * (VEL_H - 12);
+    if (!events.length) {
+      ctx.fillStyle = C.dim;
+      ctx.font = "11px system-ui, sans-serif";
+      ctx.textBaseline = "middle";
+      ctx.fillText("Drag to draw values on the grid; right-drag erases", KEYS_W + 10, top + VEL_H / 2);
+      return;
+    }
+    ctx.strokeStyle = C.ghost;
+    ctx.fillStyle = "rgba(143,180,216,0.15)";
+    ctx.beginPath();
+    // Before the first point the last value carries over from the previous loop.
+    let v = events[events.length - 1].value;
+    ctx.moveTo(KEYS_W, yOf(v));
+    for (const e of events) {
+      const x = this.tickToX(e.tick);
+      ctx.lineTo(x, yOf(v));
+      ctx.lineTo(x, yOf(e.value));
+      v = e.value;
+    }
+    const endX = Math.min(w, this.tickToX(clip.lengthTicks));
+    ctx.lineTo(endX, yOf(v));
+    ctx.stroke();
+    ctx.lineTo(endX, h - 4);
+    ctx.lineTo(KEYS_W, h - 4);
+    ctx.closePath();
+    ctx.fill();
+    ctx.fillStyle = C.ghost;
+    for (const e of events) {
+      const x = this.tickToX(e.tick);
+      if (x < KEYS_W - 4 || x > w) continue;
+      ctx.beginPath();
+      ctx.arc(x, yOf(e.value), 2.5, 0, Math.PI * 2);
+      ctx.fill();
+    }
   }
 
   private drawRuler(clip: Clip) {

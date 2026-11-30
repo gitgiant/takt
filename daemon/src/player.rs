@@ -12,7 +12,7 @@
 //! position.
 
 use crate::midi::{MidiBackend, MidiOut};
-use crate::model::{Clip, Note, PPQ, Project, SWING_MIN};
+use crate::model::{CcEvent, Clip, Note, PPQ, Project, SWING_MIN};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, TryRecvError};
@@ -114,6 +114,25 @@ pub struct SongEvent {
     pub velocity: u8,
 }
 
+/// Song-mode CC events `(tick, track, cc, value)` with scheduler tick in `[a, b)`.
+pub fn song_ccs(snap: &Snapshot, map: &SongMap, a: u64, b: u64) -> Vec<(u64, usize, u8, u8)> {
+    let mut out = vec![];
+    for (ga, gb, d) in map.segments(a, b) {
+        let (pa, pb) = (ga - d, gb - d);
+        for (ti, t) in snap.song.iter().enumerate() {
+            for it in &t.items {
+                let (s, e) = (it.start, it.start + it.length);
+                let (la, lb) = (pa.max(s), pb.min(e));
+                if la < lb {
+                    out.extend(ccs_in(&it.clip, la - s, lb - s).into_iter().map(|(local, c)| (s + local + d, ti, c.cc, c.value)));
+                }
+            }
+        }
+    }
+    out.sort_by_key(|x| (x.0, x.1));
+    out
+}
+
 /// Song-mode note-ons with scheduler tick in `[a, b)`. A note is cut at the
 /// end of its placement and at the loop point.
 pub fn song_events(snap: &Snapshot, map: &SongMap, a: u64, b: u64) -> Vec<SongEvent> {
@@ -211,6 +230,55 @@ pub fn swung_length(n: &Note, swing: u8) -> u64 {
     b.saturating_sub(a).max(1)
 }
 
+thread_local! {
+    /// Seed for note chance rolls on the player thread, new each time playback starts.
+    static SEED: std::cell::Cell<u64> = const { std::cell::Cell::new(0x9E37_79B9_7F4A_7C15) };
+}
+
+fn mix(mut x: u64) -> u64 {
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^ (x >> 31)
+}
+
+/// Whether a note plays on loop pass `k`. The roll depends only on the note,
+/// the pass and the play's seed, so looking ahead twice gives the same answer.
+pub fn plays(n: &Note, k: u64) -> bool {
+    n.chance >= 100 || (mix(SEED.get() ^ mix(n.id ^ k.wrapping_mul(0x2545_F491_4F6C_DD1D))) % 100) < n.chance as u64
+}
+
+/// CC events of a looping clip with global tick in `[a, b)`.
+pub fn ccs_in(clip: &Clip, a: u64, b: u64) -> Vec<(u64, &CcEvent)> {
+    let len = clip.length_ticks as u64;
+    let mut out = vec![];
+    if len == 0 || b <= a || clip.cc.is_empty() {
+        return out;
+    }
+    for k in a / len..=(b - 1) / len {
+        for e in &clip.cc {
+            let t = k * len + e.tick as u64;
+            if e.tick < clip.length_ticks && t >= a && t < b {
+                out.push((t, e));
+            }
+        }
+    }
+    out.sort_by_key(|(t, _)| *t);
+    out
+}
+
+/// First CC event at or after `from`.
+pub fn next_cc(clip: &Clip, from: u64) -> Option<u64> {
+    let len = clip.length_ticks as u64;
+    if len == 0 {
+        return None;
+    }
+    let base = from / len * len;
+    clip.cc.iter().filter(|e| e.tick < clip.length_ticks).map(|e| {
+        let t = base + e.tick as u64;
+        if t >= from { t } else { t + len }
+    }).min()
+}
+
 /// Note-ons of a looping clip with global tick in `[a, b)`.
 pub fn note_ons_in(clip: &Clip, swing: u8, a: u64, b: u64) -> Vec<(u64, &Note)> {
     let len = clip.length_ticks as u64;
@@ -224,7 +292,7 @@ pub fn note_ons_in(clip: &Clip, swing: u8, a: u64, b: u64) -> Vec<(u64, &Note)> 
                 continue;
             }
             let t = k * len + swung_start(n.start, swing, clip.length_ticks);
-            if t >= a && t < b {
+            if t >= a && t < b && plays(n, k) {
                 out.push((t, n));
             }
         }
@@ -520,6 +588,8 @@ fn run(backend: Arc<dyn MidiBackend>, mut snap: Arc<Snapshot>, rx: mpsc::Receive
                     from
                 };
                 status.song.store(as_song, Ordering::Relaxed);
+                let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(1);
+                SEED.set(mix(nanos));
                 anchor = Anchor { at: Instant::now(), tick: from as f64, bpm: snap.bpm.max(1.0) };
                 status.set_anchor(Some(anchor));
                 cursor = from;
@@ -621,6 +691,10 @@ fn run(backend: Arc<dyn MidiBackend>, mut snap: Arc<Snapshot>, rx: mpsc::Receive
             }
         });
         if let Some(map) = &song {
+            for (_, ti, cc, value) in song_ccs(&snap, map, cursor, end) {
+                let t = &snap.song[ti];
+                ports.send(&t.port, &[0xB0 | (t.channel.clamp(1, 16) - 1), cc, value]);
+            }
             for ev in song_events(&snap, map, cursor, end) {
                 let t = &snap.song[ev.track];
                 let ch = t.channel.clamp(1, 16) - 1;
@@ -636,6 +710,10 @@ fn run(backend: Arc<dyn MidiBackend>, mut snap: Arc<Snapshot>, rx: mpsc::Receive
         let pattern_tracks: &[PlayTrack] = if song.is_some() { &[] } else { &snap.tracks };
         for t in pattern_tracks {
             let ch = t.channel.clamp(1, 16) - 1;
+            // Controllers first, so a note starting with a CC change hears it.
+            for (_, e) in ccs_in(&t.clip, cursor, end) {
+                ports.send(&t.port, &[0xB0 | ch, e.cc, e.value]);
+            }
             for (tick, n) in note_ons_in(&t.clip, t.swing, cursor, end) {
                 if let Some(i) = sounding
                     .iter()
@@ -667,12 +745,18 @@ fn run(backend: Arc<dyn MidiBackend>, mut snap: Arc<Snapshot>, rx: mpsc::Receive
             if let Some(x) = next_note_on(&t.clip, t.swing, cursor) {
                 next = next.min(x);
             }
+            if let Some(x) = next_cc(&t.clip, cursor) {
+                next = next.min(x);
+            }
         }
         if let Some(map) = &song {
             // Look a little past the 10 ms wake-up cap for the next note-on.
             let window = (anchor.ticks_per_sec() * 0.015).ceil() as u64 + 1;
             if let Some(ev) = song_events(&snap, map, cursor, cursor + window).first() {
                 next = next.min(ev.tick);
+            }
+            if let Some(c) = song_ccs(&snap, map, cursor, cursor + window).first() {
+                next = next.min(c.0);
             }
         }
         // Wake at least every 10 ms to publish the playhead.
@@ -707,7 +791,7 @@ mod tests {
             notes: starts
                 .iter()
                 .enumerate()
-                .map(|(i, &s)| Note { id: i as u64 + 1, pitch: 60, start: s, length: 100, velocity: 100, muted: false })
+                .map(|(i, &s)| Note { id: i as u64 + 1, pitch: 60, start: s, length: 100, velocity: 100, muted: false, chance: 100 })
                 .collect(),
             cc: vec![],
         }
@@ -738,7 +822,7 @@ mod tests {
         assert_eq!(ticks, vec![0, 316, 480, 796, 960, 1276, 1440]);
         assert_eq!(next_note_on(&c, 66, 1), Some(316));
         // An on-beat 16th note gets longer; the swung one gets shorter.
-        let sixteenth = |start| Note { id: 1, pitch: 60, start, length: 240, velocity: 100, muted: false };
+        let sixteenth = |start| Note { id: 1, pitch: 60, start, length: 240, velocity: 100, muted: false, chance: 100 };
         assert_eq!(swung_length(&sixteenth(0), 66), 316);
         assert_eq!(swung_length(&sixteenth(240), 66), 164);
     }
@@ -871,5 +955,34 @@ mod tests {
         assert_eq!(s.tracks[0].port, "b");
         p.meta.tracks[1].mute = true;
         assert_eq!(Snapshot::from_project(&p).tracks.len(), 0);
+    }
+
+    #[test]
+    fn chance_drops_notes_per_pass_and_is_stable() {
+        let mut c = clip(PPQ, &[0]);
+        c.notes[0].chance = 50;
+        let played = (0..2000u64).filter(|&k| plays(&c.notes[0], k)).count();
+        assert!((800..1200).contains(&played), "{played} of 2000 at 50%");
+        // Same pass, same answer (the scheduler looks ahead more than once).
+        assert_eq!(note_ons_in(&c, 50, 0, PPQ as u64 * 64).len(), note_ons_in(&c, 50, 0, PPQ as u64 * 64).len());
+        c.notes[0].chance = 100;
+        assert_eq!(note_ons_in(&c, 50, 0, PPQ as u64 * 64).len(), 64);
+    }
+
+    #[test]
+    fn cc_events_loop_with_the_clip() {
+        let mut c = clip(PPQ * 2, &[]);
+        c.cc = vec![CcEvent { cc: 74, tick: 0, value: 10 }, CcEvent { cc: 74, tick: PPQ, value: 90 }];
+        let got: Vec<_> = ccs_in(&c, 0, PPQ as u64 * 4).iter().map(|(t, e)| (*t, e.value)).collect();
+        assert_eq!(got, vec![(0, 10), (960, 90), (1920, 10), (2880, 90)]);
+        assert_eq!(next_cc(&c, 961), Some(1920));
+        let snap = Snapshot {
+            song: vec![SongTrack { port: "p".into(), channel: 1, swing: 50, items: vec![SongItem { start: PPQ as u64 * 4, length: PPQ as u64 * 2, clip: c }] }],
+            song_end: PPQ as u64 * 8,
+            ..Default::default()
+        };
+        let map = SongMap { start: 0, end: PPQ as u64 * 8 };
+        let got: Vec<_> = song_ccs(&snap, &map, 0, PPQ as u64 * 8).iter().map(|x| (x.0, x.3)).collect();
+        assert_eq!(got, vec![(3840, 10), (4800, 90)]);
     }
 }

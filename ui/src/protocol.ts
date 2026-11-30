@@ -9,6 +9,14 @@ export interface Note {
   length: number;
   velocity: number;
   muted?: boolean;
+  /** Percent chance (1-100) it plays each time round; absent means always. */
+  chance?: number;
+}
+
+export interface CcEvent {
+  cc: number;
+  tick: number;
+  value: number;
 }
 
 export interface Clip {
@@ -19,7 +27,7 @@ export interface Clip {
   scale: string;
   bpm: number;
   notes: Note[];
-  cc: { cc: number; tick: number; value: number }[];
+  cc: CcEvent[];
 }
 
 /** A clip placed on a track's playlist lane; the clip loops to fill `length`. */
@@ -165,6 +173,8 @@ export type Command =
   | { op: "setBpm"; bpm: number }
   | { op: "addTrack"; track: Track }
   | { op: "updateTrack"; track: Track }
+  | ({ op: "editTrack"; id: string } & Partial<Omit<Track, "id">>)
+  | { op: "setCc"; clip: string; cc: number; events: CcEvent[] }
   | { op: "removeTrack"; id: string }
   | { op: "setClockOut"; ports: string[] }
   | { op: "setInput"; port: string }
@@ -212,6 +222,8 @@ export interface TransportMsg {
   /** Song position while playing the song; equals `tick` otherwise. */
   pos: number;
   portErrors: string[];
+  /** Connected clients (browser tabs, devices). */
+  clients: number;
   jitter: { events: number; meanUs: number; p99Us: number; maxUs: number };
   input: InputStatus;
 }
@@ -390,7 +402,8 @@ export interface Handlers {
   ai(m: AiMsg): void;
   song(m: SongMsg): void;
   patch(m: PatchMsg): void;
-  connection(up: boolean): void;
+  /** `why` explains a refused connection (e.g. a missing token). */
+  connection(up: boolean, why?: string): void;
   error(msg: string): void;
 }
 
@@ -406,10 +419,43 @@ export class Client {
     this.connect();
   }
 
+  /**
+   * The access token for remote use (Tailscale). A `?token=` link stores it
+   * for this host and drops it from the address bar, so it does not linger
+   * in history or get shared with a screenshot.
+   */
+  private token(): string | null {
+    const params = new URLSearchParams(location.search);
+    const fromUrl = params.get("token");
+    if (fromUrl) {
+      localStorage.setItem("takt.token", fromUrl);
+      params.delete("token");
+      const q = params.toString();
+      history.replaceState(null, "", `${location.pathname}${q ? `?${q}` : ""}${location.hash}`);
+    }
+    return fromUrl ?? localStorage.getItem("takt.token");
+  }
+
   private url(): string {
     const proto = location.protocol === "https:" ? "wss:" : "ws:";
-    const token = new URLSearchParams(location.search).get("token");
+    const token = this.token();
     return `${proto}//${location.host}/ws${token ? `?token=${encodeURIComponent(token)}` : ""}`;
+  }
+
+  /** Why the daemon refuses us, if it is up and does. */
+  private async refusal(): Promise<string | undefined> {
+    try {
+      const token = localStorage.getItem("takt.token");
+      const r = await fetch(`/api/auth${token ? `?token=${encodeURIComponent(token)}` : ""}`);
+      if (r.status !== 403) return undefined;
+      const why = await r.text();
+      if (why === "bad token" || why === "token required") {
+        return `${why}: open the link printed by \`taktd serve --tailscale\` (it ends in ?token=...)`;
+      }
+      return `connection refused: ${why}`;
+    } catch {
+      return undefined;
+    }
   }
 
   private connect() {
@@ -417,7 +463,7 @@ export class Client {
     this.ws = ws;
     ws.onopen = () => this.h.connection(true);
     ws.onclose = () => {
-      this.h.connection(false);
+      void this.refusal().then((why) => this.h.connection(false, why));
       for (const resolve of this.pending.values()) resolve({ type: "ack", reqId: null, ok: false, error: "disconnected" });
       this.pending.clear();
       setTimeout(() => this.connect(), 1000);

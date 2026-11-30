@@ -164,7 +164,7 @@ mod tests {
             start: 0,
             length: 480,
             velocity: 100,
-            muted: false,
+            muted: false, chance: 100,
         });
         let mut extra = p.clips["clip-1"].clone();
         extra.clip = "bass-a".into();

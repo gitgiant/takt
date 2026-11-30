@@ -1,6 +1,6 @@
 //! Standard MIDI File import and export.
 
-use crate::model::{Note, PPQ, Project};
+use crate::model::{CcEvent, Note, PPQ, Project};
 use crate::player::{swung_length, swung_start};
 use midly::num::{u4, u7, u15, u24, u28};
 use midly::{Format, Header, MetaMessage, MidiMessage, Smf, Timing, TrackEvent, TrackEventKind};
@@ -12,6 +12,8 @@ const BAR: u32 = PPQ * 4;
 pub struct Imported {
     /// All tracks and channels merged, rescaled to [`PPQ`], ids unset.
     pub notes: Vec<Note>,
+    /// Controller changes (all channels merged; later values at a tick win).
+    pub cc: Vec<CcEvent>,
     /// Whole bars covering the notes, between one bar and `max_len`.
     pub length_ticks: u32,
     pub bpm: Option<f64>,
@@ -27,6 +29,7 @@ pub fn import(bytes: &[u8], max_len: u32) -> Result<Imported, String> {
     };
     let scale = |t: u64| (t * PPQ as u64 + ppq / 2) / ppq;
     let mut notes = vec![];
+    let mut cc: Vec<CcEvent> = vec![];
     let mut bpm = None;
     let mut dropped = 0;
     for track in &smf.tracks {
@@ -45,7 +48,7 @@ pub fn import(bytes: &[u8], max_len: u32) -> Result<Imported, String> {
                     start: s as u32,
                     length: e.saturating_sub(s).clamp(1, max_len as u64) as u32,
                     velocity: velocity.clamp(1, 127),
-                    muted: false,
+                    muted: false, chance: 100,
                 });
             }
         };
@@ -66,6 +69,12 @@ pub fn import(bytes: &[u8], max_len: u32) -> Result<Imported, String> {
                         MidiMessage::NoteOn { key, .. } | MidiMessage::NoteOff { key, .. } => {
                             close(&mut open, (ch, key.as_int()), now, &mut notes);
                         }
+                        MidiMessage::Controller { controller, value } if controller.as_int() < 120 => {
+                            let t = scale(now);
+                            if t < max_len as u64 {
+                                cc.push(CcEvent { cc: controller.as_int(), tick: t as u32, value: value.as_int() });
+                            }
+                        }
                         _ => {}
                     }
                 }
@@ -80,7 +89,13 @@ pub fn import(bytes: &[u8], max_len: u32) -> Result<Imported, String> {
     notes.sort_by_key(|n| (n.start, n.pitch));
     let end = notes.iter().map(|n| n.start + n.length).max().unwrap_or(0);
     let length_ticks = end.div_ceil(BAR).max(1).saturating_mul(BAR).min(max_len / BAR * BAR).max(BAR);
-    Ok(Imported { notes, length_ticks, bpm, dropped })
+    // One value per controller and tick, within the clip.
+    cc.retain(|e| e.tick < length_ticks);
+    cc.reverse();
+    let mut seen = std::collections::HashSet::new();
+    cc.retain(|e| seen.insert((e.cc, e.tick)));
+    cc.sort_by_key(|e| (e.tick, e.cc));
+    Ok(Imported { notes, cc, length_ticks, bpm, dropped })
 }
 
 /// Export tracks as a format-1 file at [`PPQ`], each clip looped (with its
@@ -126,9 +141,18 @@ pub fn export(p: &Project, tracks: Option<&[String]>, length: Option<u32>, song:
         };
         // (on, off, pitch, velocity) over the whole export.
         let mut played: Vec<(u64, u64, u8, u8)> = vec![];
+        let mut ccs: Vec<(u64, u8, u8)> = vec![];
         for (clip, at, span) in spans {
             let len = clip.length_ticks.max(1) as u64;
             let end = (at + span).min(total);
+            for k in 0..span.div_ceil(len) {
+                for e in clip.cc.iter().filter(|e| (e.tick as u64) < len) {
+                    let t = at + k * len + e.tick as u64;
+                    if t < end {
+                        ccs.push((t, e.cc, e.value));
+                    }
+                }
+            }
             for k in 0..span.div_ceil(len) {
                 for n in clip.notes.iter().filter(|n| !n.muted && (n.start as u64) < len) {
                     let on = at + k * len + swung_start(n.start, t.swing, clip.length_ticks);
@@ -148,7 +172,10 @@ pub fn export(p: &Project, tracks: Option<&[String]>, length: Option<u32>, song:
             last.insert(played[j].2, j);
         }
         // (tick, note-offs first, message)
-        let mut evs: Vec<(u64, u8, MidiMessage)> = vec![];
+        let mut evs: Vec<(u64, u8, MidiMessage)> = ccs
+            .into_iter()
+            .map(|(t, c, v)| (t, 0, MidiMessage::Controller { controller: u7::new(c), value: u7::new(v.min(127)) }))
+            .collect();
         for (on, off, pitch, vel) in played {
             evs.push((on, 1, MidiMessage::NoteOn { key: u7::new(pitch), vel: u7::new(vel.clamp(1, 127)) }));
             evs.push((off.max(on + 1), 0, MidiMessage::NoteOff { key: u7::new(pitch), vel: u7::new(0) }));
@@ -180,7 +207,20 @@ mod tests {
     use super::*;
 
     fn n(pitch: u8, start: u32, length: u32) -> Note {
-        Note { id: 1, pitch, start, length, velocity: 100, muted: false }
+        Note { id: 1, pitch, start, length, velocity: 100, muted: false, chance: 100 }
+    }
+
+    #[test]
+    fn cc_roundtrips() {
+        let mut p = Project::new("song");
+        let clip = p.clips.get_mut("clip-1").unwrap();
+        clip.length_ticks = BAR;
+        clip.notes = vec![n(60, 0, 480)];
+        clip.cc = vec![CcEvent { cc: 74, tick: 0, value: 20 }, CcEvent { cc: 74, tick: 960, value: 100 }];
+        let bytes = export(&p, None, Some(BAR * 2), false).unwrap();
+        let im = import(&bytes, BAR * 256).unwrap();
+        let got: Vec<_> = im.cc.iter().map(|e| (e.cc, e.tick, e.value)).collect();
+        assert_eq!(got, vec![(74, 0, 20), (74, 960, 100), (74, 3840, 20), (74, 4800, 100)]);
     }
 
     #[test]
