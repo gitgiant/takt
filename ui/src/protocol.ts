@@ -66,6 +66,54 @@ export interface Track {
   solo: boolean;
   /** 50 (straight) to 75. */
   swing: number;
+  /** Patch sent to the track's device (DX7 tracks). */
+  patch?: string;
+}
+
+/** Mirrors daemon/src/dx7.rs. `operators[0]` is OP1. */
+export interface Operator {
+  egRates: number[];
+  egLevels: number[];
+  kbdBreakPoint: number;
+  kbdLeftDepth: number;
+  kbdRightDepth: number;
+  kbdLeftCurve: number;
+  kbdRightCurve: number;
+  kbdRateScaling: number;
+  ampModSens: number;
+  keyVelSens: number;
+  outputLevel: number;
+  /** 0 ratio, 1 fixed. */
+  oscMode: number;
+  freqCoarse: number;
+  freqFine: number;
+  /** 0-14, 7 is centre. */
+  detune: number;
+}
+
+export interface Voice {
+  name: string;
+  operators: Operator[];
+  pitchEgRates: number[];
+  pitchEgLevels: number[];
+  /** 0-31 (shown as 1-32). */
+  algorithm: number;
+  feedback: number;
+  oscKeySync: number;
+  lfoSpeed: number;
+  lfoDelay: number;
+  lfoPitchModDepth: number;
+  lfoAmpModDepth: number;
+  lfoSync: number;
+  lfoWave: number;
+  pitchModSens: number;
+  /** 0-48, 24 = no transpose. */
+  transpose: number;
+}
+
+export interface Patch {
+  id: string;
+  voice: Voice;
 }
 
 /** Mirrors daemon/src/profile.rs. */
@@ -104,6 +152,7 @@ export interface Project {
   /** The approved song map. */
   songPlan?: SongPlan;
   clips: Record<string, Clip>;
+  patches: Record<string, Patch>;
 }
 
 export type NewNote = Omit<Note, "id">;
@@ -131,6 +180,8 @@ export type Command =
   | { op: "deleteMarker"; id: number }
   | { op: "setLoop"; region: [number, number] | null }
   | { op: "setSongPlan"; plan: SongPlan | null }
+  | { op: "setPatch"; patch: Patch }
+  | { op: "deletePatch"; id: string }
   | { op: "batch"; cmds: Command[] }
   | { op: "undo" }
   | { op: "redo" };
@@ -182,6 +233,8 @@ export interface Ack {
   data?: string;
   // aiRequest: the clip the candidates land in
   clip?: string;
+  // parseSyx
+  voices?: Voice[];
 }
 
 export interface PortsMsg {
@@ -295,7 +348,40 @@ export interface SongMsg {
   turns: number;
 }
 
-type ServerMsg = StateMsg | TransportMsg | Ack | PortsMsg | AiMsg | SongMsg | { type: "hello"; ppq: number; version: string };
+/** Mirrors daemon/src/patch.rs and server_patch.rs. */
+export interface PatchRequest {
+  track: string;
+  prompt: string;
+  /** Start from the track's current voice. */
+  mutate: boolean;
+  count: number;
+}
+
+export interface PatchCandidate {
+  id: number;
+  comment: string;
+  voice: Voice;
+}
+
+export interface PatchSession {
+  status: "idle" | "running" | "error";
+  error: string | null;
+  model: string | null;
+  chars: number;
+  candidates: PatchCandidate[];
+  /** Candidate on the device in place of the patch. */
+  trying: number | null;
+  mutate: boolean;
+}
+
+export interface PatchMsg {
+  type: "patch";
+  available: boolean;
+  /** Keyed by track id. */
+  sessions: Record<string, PatchSession>;
+}
+
+type ServerMsg = StateMsg | TransportMsg | Ack | PortsMsg | AiMsg | SongMsg | PatchMsg | { type: "hello"; ppq: number; version: string };
 
 export interface Handlers {
   state(s: StateMsg): void;
@@ -303,6 +389,7 @@ export interface Handlers {
   ports(p: PortsMsg): void;
   ai(m: AiMsg): void;
   song(m: SongMsg): void;
+  patch(m: PatchMsg): void;
   connection(up: boolean): void;
   error(msg: string): void;
 }
@@ -352,6 +439,9 @@ export class Client {
           break;
         case "song":
           this.h.song(m);
+          break;
+        case "patch":
+          this.h.patch(m);
           break;
         case "ack": {
           if (!m.ok && m.error) this.h.error(m.error);
@@ -443,6 +533,37 @@ export class Client {
   }
   songCancel() {
     this.raw({ type: "songCancel" });
+  }
+
+  /** Live DX7 parameter change on the track's device; commit with setPatch. */
+  patchParam(track: string, param: number, value: number) {
+    this.raw({ type: "patchParam", track, param, value });
+  }
+  sendPatch(track: string) {
+    this.raw({ type: "sendPatch", track });
+  }
+  /** Voices in a .syx file (base64): single voices or a 32-voice bank. */
+  parseSyx(data: string): Promise<Ack> {
+    return this.request({ type: "parseSyx", data });
+  }
+  /** One patch as a voice .syx, several as a bank. */
+  exportSyx(patches: string[]): Promise<Ack> {
+    return this.request({ type: "exportSyx", patches });
+  }
+  patchAi(request: PatchRequest): Promise<Ack> {
+    return this.request({ type: "patchAi", request });
+  }
+  patchKeep(track: string, candidate: number, asNew: boolean): Promise<Ack> {
+    return this.request({ type: "patchKeep", track, candidate, asNew });
+  }
+  patchTry(track: string, candidate: number | null) {
+    this.raw({ type: "patchTry", track, candidate });
+  }
+  patchDiscard(track: string) {
+    this.raw({ type: "patchDiscard", track });
+  }
+  patchCancel(track: string) {
+    this.raw({ type: "patchCancel", track });
   }
 
   play(fromTick = 0, song = false) {

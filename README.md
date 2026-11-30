@@ -2,7 +2,7 @@
 
 MIDI composition and sequencing for external synths: a Rust daemon (`taktd`) that owns MIDI, clock and project state, and an FL Studio-style piano roll in the browser. See [prd.md](prd.md).
 
-Status: **M0 spike, M1 piano roll, M2 tracks, M3 AI clips** (the v0.1 cut line), **M4 timeline**, **M5 song AI**. Patches are next.
+Status: **M0 spike, M1 piano roll, M2 tracks, M3 AI clips** (the v0.1 cut line), **M4 timeline**, **M5 song AI**, **M6 patches**. Polish (M7) is next.
 
 ## Run (Windows)
 
@@ -55,6 +55,16 @@ The **Song** tab of the AI panel arranges the whole song in stages.
 
 Keeping a section replaces what the tracks named in it play over its bars: placements that start earlier are cut at the section start, ones that start inside are removed. Tracks not named in the section are left alone, and each track's current clip stays as it was. New clips are named after the section and track (`drop-bass`). **Scale lock** keeps written notes in the project's key. Planning and writing use the larger model; the planning conversation and a log are in `history/song.json`. Written sections waiting to be kept live in the daemon's memory, as clip candidates do.
 
+## Patches (DX7 voices)
+
+Tracks on a DX7-type device (the FM-1 and SMK-37 profiles) get a **Patch** button (V) that opens the patch panel.
+
+- **Patch** picks the track's voice from the project's patches; **New** makes an INIT VOICE, **Copy** duplicates, **Delete** removes it from the project. Patches live in `patches/<id>.json` (named parameters) with a `.syx` copy next to each.
+- **Recall:** the daemon sends each routed FM track its voice (a single-voice dump to the edit buffer, on the track's channel) when the project loads and whenever the voice, the track's patch, port or channel change, undo included. **Send** sends it again, e.g. after power-cycling the synth.
+- **Editing:** every voice parameter is in the panel: algorithm (carriers are highlighted), feedback, LFO, pitch EG, and per operator level, frequency (shown as a ratio or Hz), detune, envelope, keyboard scaling and sensitivities. Changes go to the synth live as single-parameter SysEx while you type or scroll a value; each finished change is one undo step.
+- **.syx:** **Import .syx** reads a single voice or a 32-voice bank (pick a voice from the bank and press **Use**). **Export .syx** saves the patch as a single voice; **Export bank** saves every patch in the project as a 32-voice bank file. Nothing is ever written to the synth's own voice memory.
+- **AI patch design:** describe a sound and press **Design**, or **Vary patch** to start from the current voice. **Try** sends a candidate to the synth so you can play it, **Back to patch** returns to the patch; **Keep** / **Replace patch** stores it (one undo step), **Keep as new** adds it as a new patch. The model returns named parameters; the daemon clamps every value into range and builds the SysEx and checksum itself. Design uses the larger model, Vary the fast one.
+
 ## Daemon commands
 
 | Command | What it does |
@@ -87,6 +97,7 @@ Port names match by case-insensitive substring, e.g. `--port fm-1`.
 | L | Scale lock: new and moved notes snap into the clip's key and scale |
 | G | Ghost notes from other tracks, looped at their own lengths |
 | A | AI panel (when an API key is set) |
+| V | Patch panel (DX7 tracks) |
 | M | Pattern / Song mode |
 | F5 | Show / hide the playlist |
 | Ctrl+B | Duplicate the playlist selection (when the playlist has focus) |
@@ -115,19 +126,22 @@ daemon/src/
   input.rs    input keyboard: play-through routing and loop recording
   smf.rs      .mid import and export
   midi.rs     midir (WinMM / ALSA) behind a trait, plus a mock with injectable inputs
-  dx7.rs      DX7 VCED voice <-> SysEx, single-parameter changes
+  dx7.rs      DX7 voice <-> single-voice SysEx and 32-voice banks, parameter changes
   server.rs   WebSocket protocol, Host/Origin checks, bearer token, auto-save
   ai.rs       AI requests: plan, prompt, locks, candidate shaping
   claude.rs   Claude API provider (streaming)
   server_ai.rs per-clip AI sessions, audition, keep, history
   song.rs     song AI: section map, fill prompts, part shaping, keep commands
   server_song.rs song AI session: plan, approve, fill, audition, keep, history
+  patch.rs    DX7 tracks, AI patch design prompt, schema and lenient voice reading
+  server_patch.rs voice recall, live parameter changes, .syx, patch AI sessions
 daemon/devices/ built-in device profiles
 ui/src/
   protocol.ts types and client
   pianoroll.ts canvas editor
   ai.ts       AI panel: requests, candidates, keep (helpers unit-tested)
   playlist.ts song playlist canvas
+  patch.ts    patch panel: voice editor, .syx, AI design (parameter map unit-tested)
   song.ts     song AI tab: map editor, sections, ghosts (helpers unit-tested)
   arrange.ts  playlist logic: move, resize, duplicate, clip ids (unit-tested)
   music.ts    snap, scales, note edits (unit-tested)

@@ -66,10 +66,21 @@ pub struct Track {
     /// MPC-style swing on 16ths: 50 is straight, 66 is a triplet feel, max 75.
     #[serde(default = "straight")]
     pub swing: u8,
+    /// Patch (DX7 voice) sent to this track's device; FM tracks only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub patch: Option<String>,
 }
 
 fn straight() -> u8 {
     50
+}
+
+/// A synth voice stored with the project, one file per patch in `patches/`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Patch {
+    pub id: String,
+    pub voice: crate::dx7::Voice,
 }
 
 /// A clip placed on a track's playlist lane. The clip loops to fill `length`.
@@ -203,6 +214,9 @@ pub struct Project {
     #[serde(flatten)]
     pub meta: ProjectMeta,
     pub clips: BTreeMap<String, Clip>,
+    /// Kept in `patches/<id>.json` (with a `.syx` copy).
+    #[serde(default)]
+    pub patches: BTreeMap<String, Patch>,
 }
 
 impl Project {
@@ -237,6 +251,7 @@ impl Project {
                     mute: false,
                     solo: false,
                     swing: SWING_MIN,
+                    patch: None,
                 }],
                 clock_out: vec![],
                 input: String::new(),
@@ -254,6 +269,7 @@ impl Project {
                 song_plan: None,
             },
             clips,
+            patches: BTreeMap::new(),
         }
     }
 }

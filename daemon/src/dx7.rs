@@ -148,6 +148,26 @@ impl Voice {
 
     /// Raw VCED bytes. Fails if any parameter is out of range.
     pub fn to_vced(&self) -> Result<[u8; VCED_LEN], String> {
+        let v = self.raw_vced();
+        for (i, &b) in v[..145].iter().enumerate() {
+            let max = param_max(i as u16);
+            if b > max {
+                return Err(format!("parameter {} ({}) = {b}, max {max}", i, param_name(i as u16)));
+            }
+        }
+        Ok(v)
+    }
+
+    /// Every parameter pulled into its range; the name is cut to 10 printable characters.
+    pub fn clamped(&self) -> Voice {
+        let mut v = self.raw_vced();
+        for (i, b) in v[..145].iter_mut().enumerate() {
+            *b = (*b).min(param_max(i as u16));
+        }
+        Voice::from_vced(&v).expect("clamped voice is in range")
+    }
+
+    fn raw_vced(&self) -> [u8; VCED_LEN] {
         let mut v = [0u8; VCED_LEN];
         // VCED stores OP6 first.
         for (slot, op) in self.operators.iter().rev().enumerate() {
@@ -171,13 +191,7 @@ impl Voice {
             let c = name.get(i).copied().unwrap_or(b' ');
             v[145 + i] = if (32..127).contains(&c) { c } else { b' ' };
         }
-        for (i, &b) in v[..145].iter().enumerate() {
-            let max = param_max(i as u16);
-            if b > max {
-                return Err(format!("parameter {} ({}) = {b}, max {max}", i, param_name(i as u16)));
-            }
-        }
-        Ok(v)
+        v
     }
 
     pub fn from_vced(v: &[u8]) -> Result<Self, String> {
@@ -235,6 +249,111 @@ impl Voice {
         }
         Voice::from_vced(data)
     }
+}
+
+pub const BANK_SYX_LEN: usize = 6 + 4096 + 2;
+
+impl Voice {
+    /// The 128-byte packed form used in 32-voice banks (VMEM).
+    pub fn to_vmem(&self) -> [u8; 128] {
+        let v = self.clamped().raw_vced();
+        let mut m = [0u8; 128];
+        for op in 0..6 {
+            let (s, d) = (op * 21, op * 17);
+            m[d..d + 11].copy_from_slice(&v[s..s + 11]);
+            m[d + 11] = (v[s + 12] << 2) | v[s + 11];
+            m[d + 12] = (v[s + 20] << 3) | v[s + 13];
+            m[d + 13] = (v[s + 15] << 2) | v[s + 14];
+            m[d + 14] = v[s + 16];
+            m[d + 15] = (v[s + 18] << 1) | v[s + 17];
+            m[d + 16] = v[s + 19];
+        }
+        m[102..110].copy_from_slice(&v[126..134]);
+        m[110] = v[134];
+        m[111] = (v[136] << 3) | v[135];
+        m[112..116].copy_from_slice(&v[137..141]);
+        m[116] = (v[143] << 4) | (v[142] << 1) | v[141];
+        m[117] = v[144];
+        m[118..128].copy_from_slice(&v[145..155]);
+        m
+    }
+
+    /// Unpack a VMEM voice. Stray bits found in real banks are masked or clamped.
+    pub fn from_vmem(m: &[u8]) -> Voice {
+        let mut v = [0u8; VCED_LEN];
+        for op in 0..6 {
+            let (s, d) = (op * 21, op * 17);
+            v[s..s + 11].copy_from_slice(&m[d..d + 11]);
+            v[s + 11] = m[d + 11] & 3;
+            v[s + 12] = (m[d + 11] >> 2) & 3;
+            v[s + 13] = m[d + 12] & 7;
+            v[s + 20] = (m[d + 12] >> 3) & 15;
+            v[s + 14] = m[d + 13] & 3;
+            v[s + 15] = (m[d + 13] >> 2) & 7;
+            v[s + 16] = m[d + 14];
+            v[s + 17] = m[d + 15] & 1;
+            v[s + 18] = (m[d + 15] >> 1) & 31;
+            v[s + 19] = m[d + 16];
+        }
+        v[126..134].copy_from_slice(&m[102..110]);
+        v[134] = m[110] & 31;
+        v[135] = m[111] & 7;
+        v[136] = (m[111] >> 3) & 1;
+        v[137..141].copy_from_slice(&m[112..116]);
+        v[141] = m[116] & 1;
+        v[142] = (m[116] >> 1) & 7;
+        v[143] = (m[116] >> 4) & 7;
+        v[144] = m[117];
+        for i in 0..10 {
+            v[145 + i] = m[118 + i] & 0x7F;
+        }
+        for (i, b) in v[..145].iter_mut().enumerate() {
+            *b = (*b).min(param_max(i as u16));
+        }
+        Voice::from_vced(&v).expect("masked voice is in range")
+    }
+}
+
+/// A 32-voice bank dump; missing voices are INIT VOICE, extra ones are dropped.
+pub fn bank_syx(voices: &[Voice], channel: u8) -> Vec<u8> {
+    let mut data = Vec::with_capacity(4096);
+    for i in 0..32 {
+        data.extend_from_slice(&voices.get(i).cloned().unwrap_or_else(Voice::init).to_vmem());
+    }
+    let mut out = vec![0xF0, 0x43, channel.clamp(1, 16) - 1, 0x09, 0x20, 0x00];
+    out.extend_from_slice(&data);
+    out.push(checksum(&data));
+    out.push(0xF7);
+    out
+}
+
+/// Every voice in a .syx file: single-voice dumps and 32-voice banks, in order.
+pub fn parse_syx(bytes: &[u8]) -> Result<Vec<Voice>, String> {
+    let mut voices = vec![];
+    let mut errors = vec![];
+    let mut i = 0;
+    while let Some(start) = bytes[i..].iter().position(|&b| b == 0xF0).map(|p| p + i) {
+        let Some(end) = bytes[start..].iter().position(|&b| b == 0xF7).map(|p| p + start) else { break };
+        let msg = &bytes[start..=end];
+        i = end + 1;
+        if msg.len() == SINGLE_VOICE_SYX_LEN {
+            match Voice::from_syx(msg) {
+                Ok(v) => voices.push(v),
+                Err(e) => errors.push(e),
+            }
+        } else if msg.len() == BANK_SYX_LEN && msg[1] == 0x43 && msg[3] == 0x09 {
+            let data = &msg[6..6 + 4096];
+            if checksum(data) != msg[6 + 4096] {
+                errors.push("bank checksum mismatch".into());
+            }
+            // A bad checksum is common in old files; the voices usually still load.
+            voices.extend(data.chunks(128).map(Voice::from_vmem));
+        }
+    }
+    if voices.is_empty() {
+        return Err(errors.pop().unwrap_or_else(|| "no DX7 voices in this file (expected a 163-byte voice or a 4104-byte bank)".into()));
+    }
+    Ok(voices)
 }
 
 /// Two's complement of the 7-bit sum.
@@ -330,6 +449,42 @@ mod tests {
         let mut v = Voice::init();
         v.algorithm = 32;
         assert!(v.to_syx(1).is_err());
+    }
+
+    #[test]
+    fn bank_roundtrip_and_parse() {
+        let mut a = Voice::init();
+        a.name = "E.PIANO 1".into();
+        a.algorithm = 4;
+        a.feedback = 6;
+        a.osc_key_sync = 1;
+        a.lfo_wave = 4;
+        a.pitch_mod_sens = 5;
+        a.operators[0].detune = 13;
+        a.operators[0].kbd_rate_scaling = 6;
+        a.operators[3].key_vel_sens = 7;
+        a.operators[3].amp_mod_sens = 3;
+        a.operators[5].freq_coarse = 31;
+        a.operators[5].osc_mode = 1;
+        a.operators[2].kbd_left_curve = 2;
+        a.operators[2].kbd_right_curve = 3;
+        assert_eq!(Voice::from_vmem(&a.to_vmem()), a);
+        let bank = bank_syx(&[a.clone()], 1);
+        assert_eq!(bank.len(), BANK_SYX_LEN);
+        let vs = parse_syx(&bank).unwrap();
+        assert_eq!(vs.len(), 32);
+        assert_eq!(vs[0], a);
+        assert_eq!(vs[1].name, "INIT VOICE");
+        // Two single voices back to back.
+        let mut two = a.to_syx(1).unwrap();
+        two.extend(Voice::init().to_syx(1).unwrap());
+        assert_eq!(parse_syx(&two).unwrap().len(), 2);
+        assert!(parse_syx(b"hello").is_err());
+        let mut wild = a.clone();
+        wild.algorithm = 77;
+        wild.operators[0].output_level = 200;
+        let c = wild.clamped();
+        assert_eq!((c.algorithm, c.operators[0].output_level), (31, 99));
     }
 
     #[test]

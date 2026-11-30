@@ -58,6 +58,9 @@ pub struct App {
     pub(crate) audition: Mutex<Option<(String, Vec<Note>)>>,
     /// Song AI: the map draft, written sections and the planning conversation.
     pub(crate) song: Mutex<crate::server_song::SongSession>,
+    /// Patch AI sessions by track.
+    pub(crate) patch_ai: Mutex<HashMap<String, crate::server_patch::PatchSession>>,
+    pub(crate) patch_sent: Mutex<crate::server_patch::Sent>,
 }
 
 #[derive(Deserialize)]
@@ -100,6 +103,21 @@ enum ClientMsg {
     /// Loop a written section in place of the song there; null stops.
     SongAudition { section: Option<usize> },
     SongCancel,
+    /// Live DX7 parameter change on a track's device (not an undo step).
+    PatchParam { track: String, param: u16, value: u8 },
+    /// Resend the track's voice to its device.
+    SendPatch { track: String },
+    /// Read voices from a .syx file (base64); the reply lists them.
+    ParseSyx { req_id: Option<u64>, data: String },
+    /// One patch as a single-voice .syx, or several as a 32-voice bank.
+    ExportSyx { req_id: Option<u64>, patches: Vec<String> },
+    PatchAi { req_id: Option<u64>, request: crate::patch::PatchRequest },
+    /// Keep a designed voice as the track's patch (or a new one), one undo step.
+    PatchKeep { req_id: Option<u64>, track: String, candidate: u32, #[serde(default)] as_new: bool },
+    /// Send a designed voice to the device in place of the patch; null goes back.
+    PatchTry { track: String, candidate: Option<u32> },
+    PatchDiscard { track: String },
+    PatchCancel { track: String },
 }
 
 const MAX_CLIP_TICKS: u32 = PPQ * 4 * 256;
@@ -185,6 +203,7 @@ impl App {
             self.broadcast(self.transport_msg());
         }
         self.broadcast(self.state_msg());
+        self.sync_patches(None);
         Ok((out, rev))
     }
 
@@ -307,6 +326,37 @@ impl App {
                 self.cancel_song();
                 None
             }
+            ClientMsg::PatchParam { track, param, value } => {
+                self.patch_param(&track, param, value).err().map(|e| json!({"type":"ack","reqId":null,"ok":false,"error":e}).to_string())
+            }
+            ClientMsg::SendPatch { track } => {
+                self.sync_patches(Some(&track));
+                None
+            }
+            ClientMsg::ParseSyx { req_id, data } => Some(
+                match B64.decode(data.trim()).map_err(|e| format!("bad file data: {e}")).and_then(|b| crate::dx7::parse_syx(&b)) {
+                    Ok(voices) => json!({"type":"ack","reqId":req_id,"ok":true,"voices":voices}).to_string(),
+                    Err(err) => json!({"type":"ack","reqId":req_id,"ok":false,"error":err}).to_string(),
+                },
+            ),
+            ClientMsg::ExportSyx { req_id, patches } => Some(match self.export_syx(&patches) {
+                Ok((name, bytes)) => json!({"type":"ack","reqId":req_id,"ok":true,"name":name,"data":B64.encode(bytes)}).to_string(),
+                Err(err) => json!({"type":"ack","reqId":req_id,"ok":false,"error":err}).to_string(),
+            }),
+            ClientMsg::PatchAi { req_id, request } => Some(Self::ack_unit(req_id, self.start_patch_ai(request))),
+            ClientMsg::PatchKeep { req_id, track, candidate, as_new } => Some(Self::ack(req_id, self.keep_patch(&track, candidate, as_new))),
+            ClientMsg::PatchTry { track, candidate } => {
+                self.try_patch(&track, candidate);
+                None
+            }
+            ClientMsg::PatchDiscard { track } => {
+                self.discard_patch_ai(&track);
+                None
+            }
+            ClientMsg::PatchCancel { track } => {
+                self.cancel_patch_ai(&track);
+                None
+            }
             ClientMsg::ExportMid { req_id, tracks, bars, song } => {
                 let r = {
                     let e = self.engine.lock().unwrap();
@@ -411,7 +461,7 @@ async fn client(mut socket: WebSocket, app: Arc<App>, peer: SocketAddr) {
     tracing::info!("client connected: {peer}");
     let mut rx = app.tx.subscribe();
     let hello = json!({"type":"hello","ppq":crate::model::PPQ,"version":env!("CARGO_PKG_VERSION")}).to_string();
-    for m in [hello, app.state_msg(), app.transport_msg(), app.ai_msg(), app.song_msg()] {
+    for m in [hello, app.state_msg(), app.transport_msg(), app.ai_msg(), app.song_msg(), app.patch_msg()] {
         if socket.send(Message::Text(m.into())).await.is_err() {
             return;
         }
@@ -488,7 +538,11 @@ pub async fn serve(cfg: Config, backend: Arc<dyn MidiBackend>) -> anyhow::Result
         sessions: Mutex::default(),
         audition: Mutex::new(None),
         song: Mutex::default(),
+        patch_ai: Mutex::default(),
+        patch_sent: Mutex::default(),
     });
+    // Recall: every routed FM track gets its voice on load.
+    app.sync_patches(None);
 
     // Auto-save shortly after edits.
     {
@@ -559,11 +613,15 @@ pub async fn serve(cfg: Config, backend: Arc<dyn MidiBackend>) -> anyhow::Result
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::patch;
     use crate::midi::Mock;
     use crate::model::Project;
 
     fn app(token: Option<&str>) -> App {
-        let backend: Arc<dyn MidiBackend> = Arc::new(Mock::new(vec![]));
+        app_on(Arc::new(Mock::new(vec![])), token)
+    }
+
+    fn app_on(backend: Arc<dyn MidiBackend>, token: Option<&str>) -> App {
         let player = Player::spawn(backend.clone(), Snapshot::default());
         App {
             engine: Mutex::new(Engine::new(Project::new("t"))),
@@ -579,6 +637,8 @@ mod tests {
             sessions: Mutex::default(),
             audition: Mutex::new(None),
             song: Mutex::default(),
+            patch_ai: Mutex::default(),
+            patch_sent: Mutex::default(),
         }
     }
 
@@ -791,6 +851,71 @@ mod tests {
         assert_eq!(placed(&a), vec!["clip-1"], "keeping is one undo step");
         let hist: Value = serde_json::from_slice(&std::fs::read(dir.path().join("history/song.json")).unwrap()).unwrap();
         assert!(hist["log"].as_array().unwrap().iter().any(|e| e["event"] == "kept"));
+    }
+
+    #[tokio::test]
+    async fn patches_recall_tweak_and_ai_keep() {
+        use crate::dx7::{self, Voice};
+        use crate::model::Patch;
+        let mock = Arc::new(Mock::new(vec!["FM-1".into()]));
+        let sent = mock.sent.clone();
+        let mut base = app_on(mock, None);
+        let voice_json = serde_json::to_string(&patch::to_ai(&Voice { name: "GLASS".into(), algorithm: 4, ..Voice::init() })).unwrap();
+        let text = format!(r#"{{"candidates":[{{"comment":"bell","voice":{voice_json}}}]}}"#);
+        base.ai = Some(Arc::new(MockAi { replies: Mutex::new(vec![text_reply(&text)]), bodies: Mutex::new(vec![]) }));
+        let a = Arc::new(base);
+        let dumps = || -> Vec<Vec<u8>> {
+            std::thread::sleep(Duration::from_millis(50));
+            sent.lock().unwrap().iter().filter(|(_, _, m)| m[0] == 0xF0).map(|(_, _, m)| m.clone()).collect()
+        };
+
+        // Routing an FM track that has a patch sends the voice once.
+        let mut t = a.engine.lock().unwrap().project.meta.tracks[0].clone();
+        a.apply(Command::SetPatch { patch: Patch { id: "keys".into(), voice: Voice::init() } }).unwrap();
+        t.device = "fm1".into();
+        t.port = "FM-1".into();
+        t.channel = 2;
+        t.patch = Some("keys".into());
+        a.apply(Command::UpdateTrack { track: t.clone() }).unwrap();
+        let d = dumps();
+        assert_eq!(d.len(), 1);
+        assert_eq!(d[0].len(), dx7::SINGLE_VOICE_SYX_LEN);
+        assert_eq!(d[0][2], 1, "track channel 2");
+
+        // A live tweak sends one parameter; committing the same voice sends nothing more.
+        a.patch_param("track-1", 134, 7).unwrap();
+        let d = dumps();
+        assert_eq!(d.last().unwrap(), &dx7::param_change(2, 134, 7).unwrap().to_vec());
+        a.apply(Command::SetPatch { patch: Patch { id: "keys".into(), voice: Voice { algorithm: 7, ..Voice::init() } } }).unwrap();
+        assert_eq!(dumps().len(), 2);
+        // Undo changes the voice: the device gets it back.
+        a.apply(Command::Undo).unwrap();
+        assert_eq!(dumps().len(), 3);
+        assert!(a.patch_param("nope", 1, 1).is_err());
+
+        // AI: try sends the candidate, discard puts the patch back, keep replaces it.
+        a.start_patch_ai(patch::PatchRequest { track: "track-1".into(), prompt: "glass".into(), mutate: false, count: 1 }).unwrap();
+        for _ in 0..100 {
+            if !a.patch_msg().contains(r#""status":"running""#) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        a.try_patch("track-1", Some(1));
+        assert_eq!(&dumps().last().unwrap()[6 + 145..6 + 150], b"GLASS");
+        a.keep_patch("track-1", 1, true).unwrap();
+        let e = a.engine.lock().unwrap();
+        assert_eq!(e.project.meta.tracks[0].patch.as_deref(), Some("glass"));
+        assert_eq!(e.project.patches["glass"].voice.algorithm, 4);
+        assert!(e.project.patches.contains_key("keys"));
+        drop(e);
+        let n = dumps().len();
+        // The kept voice is what the device already has.
+        a.sync_patches(None);
+        assert_eq!(dumps().len(), n);
+        let (name, bank) = a.export_syx(&["keys".into(), "glass".into()]).unwrap();
+        assert!(name.ends_with("-bank.syx"));
+        assert_eq!(dx7::parse_syx(&bank).unwrap()[1].name, "GLASS");
     }
 
     #[tokio::test]

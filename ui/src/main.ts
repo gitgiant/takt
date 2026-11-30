@@ -1,5 +1,6 @@
 import { AiPanel } from "./ai.ts";
 import { SongPanel } from "./song.ts";
+import { PatchPanel } from "./patch.ts";
 import { PL_SNAPS, clipPlayhead, nextClipId, sanitizeId } from "./arrange.ts";
 import { audition } from "./audition.ts";
 import { BAR, KEYS, SCALES, SNAPS, outOfRange, voiceOverflow } from "./music.ts";
@@ -78,12 +79,16 @@ const client = new Client({
     render();
     ai.render();
     songPanel.render();
+    patchPanel.render();
   },
   ai(m) {
     ai.update(m);
   },
   song(m) {
     songPanel.update(m);
+  },
+  patch(m) {
+    patchPanel.update(m);
   },
   transport(t) {
     transport = t;
@@ -158,6 +163,7 @@ function selectTrack(id: string) {
   syncFocus();
   render();
   ai.render();
+  patchPanel.render();
 }
 
 const ai: AiPanel = new AiPanel({
@@ -224,6 +230,14 @@ const songPanel: SongPanel = new SongPanel({
     playlist.reveal(tick);
   },
   invalidate: () => playlist.invalidate(),
+});
+
+const patchPanel: PatchPanel = new PatchPanel({
+  client,
+  project: () => state?.project ?? null,
+  track,
+  device,
+  status: setStatus,
 });
 
 // AI panel tabs: the current clip, or the song.
@@ -662,6 +676,7 @@ window.addEventListener("keydown", (e) => {
   else if (!ctrl && k === "l") toggle("scalelock");
   else if (!ctrl && k === "g") toggle("ghosts");
   else if (!ctrl && k === "a" && ai.available) ai.toggle();
+  else if (!ctrl && k === "v" && patchPanel.applies) patchPanel.toggle();
   else handled = false;
   if (handled) e.preventDefault();
   // Ctrl+A, Esc and Delete change the selection the AI panel works on.

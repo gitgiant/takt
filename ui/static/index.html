@@ -69,6 +69,7 @@
         <label>Ch <input id="channel" type="number" min="1" max="16" /></label>
         <label title="Send MIDI clock to this port"><input id="clock" type="checkbox" /> Clock</label>
         <label title="Swing on 16ths: 50 straight, 66 triplet feel, 75 max">Swing <input id="swing" type="number" min="50" max="75" step="1" /></label>
+        <button id="patch-toggle" title="Patch: the DX7 voice for this track (V)" hidden>Patch</button>
       </div>
       <div class="group">
         <label title="Note input keyboard; plays through to this track">In <select id="input"></select></label>
@@ -98,6 +99,47 @@
       <div id="split" title="Drag to resize"></div>
       <section id="editor">
       <canvas id="roll"></canvas>
+      <aside id="patch" hidden>
+        <div class="ai-head"><b>Patch</b><span id="patch-track" class="dim"></span></div>
+        <div class="row">
+          <label title="The voice sent to this track's device">Patch <select id="patch-select"></select></label>
+        </div>
+        <div class="row">
+          <button id="patch-new" title="A new INIT VOICE patch for this track">New</button>
+          <button id="patch-copy" title="Copy this patch to a new one">Copy</button>
+          <button id="patch-del" title="Delete this patch from the project">Delete</button>
+          <button id="patch-send" title="Send the voice to the device again">Send</button>
+        </div>
+        <div class="row">
+          <button id="patch-import" title="Load a voice or a 32-voice bank (.syx)">Import .syx</button>
+          <button id="patch-export" title="This patch as a single-voice .syx">Export .syx</button>
+          <button id="patch-bank" title="Every patch in the project as a 32-voice bank .syx (a file; nothing is written to the device)">Export bank</button>
+          <input id="syxfile" type="file" accept=".syx" hidden />
+        </div>
+        <div id="patch-bank-row" class="row" hidden>
+          <select id="patch-bank-list"></select>
+          <button id="patch-bank-use" title="Make this voice a patch on this track">Use</button>
+        </div>
+        <div id="patch-editor">
+          <label class="pg"><span>Name</span><input id="patch-name" type="text" maxlength="10" /></label>
+          <div id="patch-globals"></div>
+          <table id="patch-ops"></table>
+          <div class="dim">Changes play on the device as you make them; each one is an undo step.</div>
+        </div>
+        <fieldset id="patch-ai">
+          <legend>AI patch design</legend>
+          <textarea id="patch-ai-prompt" rows="3" placeholder="e.g. glassy electric piano with a bell attack, or for Vary: darker, slower attack"></textarea>
+          <div class="row">
+            <button id="patch-ai-go" class="primary" title="A new voice from the description (Ctrl+Enter)">Design</button>
+            <button id="patch-ai-vary" title="Variations of this patch, following the description">Vary patch</button>
+            <label title="Number of voices">Count <input id="patch-ai-count" type="number" min="1" max="4" value="2" /></label>
+            <button id="patch-ai-cancel" hidden>Cancel</button>
+          </div>
+          <div id="patch-ai-status"></div>
+          <div id="patch-ai-cands"></div>
+          <button id="patch-ai-discard" hidden>Discard</button>
+        </fieldset>
+      </aside>
       <aside id="ai" hidden>
         <div class="ai-head">
           <div class="ai-tabs"><button id="ai-tab-clip" title="Write and vary the current clip">Clip</button><button id="ai-tab-song" title="Plan the song and write it section by section">Song</button></div>

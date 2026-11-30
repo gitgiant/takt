@@ -15,6 +15,8 @@ pub mod profile;
 pub mod server;
 mod server_ai;
 mod server_song;
+mod server_patch;
+pub mod patch;
 pub mod song;
 pub mod smf;
 pub mod store;

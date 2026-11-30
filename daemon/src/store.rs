@@ -55,6 +55,30 @@ pub fn save(dir: &Path, p: &Project) -> Result<()> {
             }
         }
     }
+    // Patches: named parameters plus a single-voice .syx for other tools.
+    let patches_dir = dir.join("patches");
+    for (id, patch) in &p.patches {
+        if !valid_id(id) {
+            bail!("invalid patch id '{id}'");
+        }
+        let path = patches_dir.join(format!("{id}.json"));
+        let bytes = to_json(patch)?;
+        if fs::read(&path).ok().as_deref() != Some(&bytes[..]) {
+            write_atomic(&path, &bytes)?;
+            if let Ok(syx) = patch.voice.to_syx(1) {
+                write_atomic(&patches_dir.join(format!("{id}.syx")), &syx)?;
+            }
+        }
+    }
+    // A removed patch takes its .syx copy with it; other .syx files stay.
+    for entry in fs::read_dir(&patches_dir)? {
+        let path = entry?.path();
+        let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+        if path.extension().is_some_and(|e| e == "json") && !p.patches.contains_key(stem) {
+            fs::remove_file(&path)?;
+            let _ = fs::remove_file(path.with_extension("syx"));
+        }
+    }
     write_atomic(&dir.join("project.json"), &to_json(&p.meta)?)?;
     Ok(())
 }
@@ -79,7 +103,18 @@ pub fn load(dir: &Path) -> Result<Project> {
             }
         }
     }
-    let mut p = Project { meta, clips };
+    let mut patches = BTreeMap::new();
+    let patches_dir = dir.join("patches");
+    if patches_dir.is_dir() {
+        for entry in fs::read_dir(&patches_dir)? {
+            let path = entry?.path();
+            if path.extension().is_some_and(|e| e == "json") {
+                let patch: Patch = serde_json::from_slice(&fs::read(&path)?).with_context(|| format!("parse {}", path.display()))?;
+                patches.insert(patch.id.clone(), patch);
+            }
+        }
+    }
+    let mut p = Project { meta, clips, patches };
     // Repair: ids must be unique and below next_note_id.
     let mut max_id = 0;
     for c in p.clips.values_mut() {
@@ -142,6 +177,24 @@ mod tests {
         save(dir.path(), &p).unwrap();
         assert!(!dir.path().join("clips/bass-a.json").exists());
         assert_eq!(load(dir.path()).unwrap(), p);
+    }
+
+    #[test]
+    fn patches_roundtrip_with_syx_copies() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut p = Project::new("song");
+        let voice = crate::dx7::Voice { name: "PAD".into(), ..crate::dx7::Voice::init() };
+        p.patches.insert("pad".into(), Patch { id: "pad".into(), voice: voice.clone() });
+        fs::create_dir_all(dir.path().join("patches")).unwrap();
+        fs::write(dir.path().join("patches/imported.syx"), b"keep me").unwrap();
+        save(dir.path(), &p).unwrap();
+        assert_eq!(load(dir.path()).unwrap(), p);
+        let syx = fs::read(dir.path().join("patches/pad.syx")).unwrap();
+        assert_eq!(crate::dx7::Voice::from_syx(&syx).unwrap(), voice);
+        p.patches.clear();
+        save(dir.path(), &p).unwrap();
+        assert!(!dir.path().join("patches/pad.json").exists() && !dir.path().join("patches/pad.syx").exists());
+        assert!(dir.path().join("patches/imported.syx").exists(), "other .syx files stay");
     }
 
     #[test]

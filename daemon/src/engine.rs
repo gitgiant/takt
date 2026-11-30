@@ -48,6 +48,10 @@ pub enum Command {
     DeleteMarker { id: u64 },
     /// Song-mode loop region; none loops the whole song. Not an undo step.
     SetLoop { region: Option<[u32; 2]> },
+    /// Create or replace a patch (a DX7 voice).
+    SetPatch { patch: Patch },
+    /// Delete a patch; tracks using it are left without one.
+    DeletePatch { id: String },
     /// Set or clear the approved song map (song AI).
     SetSongPlan { plan: Option<SongPlan> },
     /// Several commands applied as a single undo step.
@@ -68,6 +72,7 @@ pub struct Outcome {
 #[derive(Debug, Clone)]
 struct Step {
     clips: Vec<(String, Option<Clip>, Option<Clip>)>,
+    patches: Vec<(String, Option<Patch>, Option<Patch>)>,
     meta: Option<(ProjectMeta, ProjectMeta)>,
 }
 
@@ -131,7 +136,7 @@ impl Engine {
                     return Err(e);
                 }
                 let step = diff(&before, &self.project);
-                if step.clips.is_empty() && step.meta.is_none() {
+                if step.clips.is_empty() && step.patches.is_empty() && step.meta.is_none() {
                     return Ok(out);
                 }
                 self.undo.push(step);
@@ -159,6 +164,16 @@ impl Engine {
                 }
                 None => {
                     self.project.clips.remove(id);
+                }
+            }
+        }
+        for (id, before, after) in &step.patches {
+            match if forward { after } else { before } {
+                Some(x) => {
+                    self.project.patches.insert(id.clone(), x.clone());
+                }
+                None => {
+                    self.project.patches.remove(id);
                 }
             }
         }
@@ -192,8 +207,16 @@ fn diff(before: &Project, after: &Project) -> Step {
             clips.push((id.clone(), b.cloned(), a.cloned()));
         }
     }
+    let mut patches = vec![];
+    let ids: std::collections::BTreeSet<&String> = before.patches.keys().chain(after.patches.keys()).collect();
+    for id in ids {
+        let (b, a) = (before.patches.get(id), after.patches.get(id));
+        if b != a {
+            patches.push((id.clone(), b.cloned(), a.cloned()));
+        }
+    }
     let meta = (before.meta != after.meta).then(|| (before.meta.clone(), after.meta.clone()));
-    Step { clips, meta }
+    Step { clips, patches, meta }
 }
 
 fn clip_mut<'a>(p: &'a mut Project, id: &str) -> Result<&'a mut Clip, String> {
@@ -268,6 +291,9 @@ fn apply_edit(p: &mut Project, profiles: &Profiles, cmd: Command, out: &mut Outc
         }
         Command::AddTrack { track } => {
             check_track(&track)?;
+            if track.patch.as_ref().is_some_and(|id| !p.patches.contains_key(id)) {
+                return Err("no such patch".into());
+            }
             if p.meta.tracks.iter().any(|t| t.id == track.id) {
                 return Err(format!("track '{}' exists", track.id));
             }
@@ -293,6 +319,11 @@ fn apply_edit(p: &mut Project, profiles: &Profiles, cmd: Command, out: &mut Outc
         }
         Command::UpdateTrack { track } => {
             check_track(&track)?;
+            if let Some(id) = &track.patch {
+                if !p.patches.contains_key(id) {
+                    return Err(format!("no patch '{id}'"));
+                }
+            }
             if !p.clips.contains_key(&track.clip) {
                 return Err(format!("no clip '{}'", track.clip));
             }
@@ -408,6 +439,21 @@ fn apply_edit(p: &mut Project, profiles: &Profiles, cmd: Command, out: &mut Outc
                 }
             }
             p.meta.loop_region = region;
+        }
+        Command::SetPatch { patch } => {
+            if !valid_id(&patch.id) {
+                return Err("patch ids must be lowercase a-z, 0-9, '-' or '_'".into());
+            }
+            patch.voice.to_vced()?;
+            p.patches.insert(patch.id.clone(), patch);
+        }
+        Command::DeletePatch { id } => {
+            p.patches.remove(&id).ok_or_else(|| format!("no patch '{id}'"))?;
+            for t in &mut p.meta.tracks {
+                if t.patch.as_deref() == Some(id.as_str()) {
+                    t.patch = None;
+                }
+            }
         }
         Command::SetSongPlan { plan } => {
             if let Some(plan) = &plan {
@@ -631,6 +677,30 @@ mod tests {
 
     fn place(start: u32) -> Placement {
         Placement { id: 0, track: "track-1".into(), clip: "clip-1".into(), start, length: PPQ * 4 }
+    }
+
+    #[test]
+    fn patches_undo_and_follow_tracks() {
+        let mut e = Engine::new(Project::new("t"));
+        let mut v = crate::dx7::Voice::init();
+        v.name = "BRASS".into();
+        e.apply(Command::SetPatch { patch: Patch { id: "brass".into(), voice: v.clone() } }).unwrap();
+        let mut t = e.project.meta.tracks[0].clone();
+        t.patch = Some("brass".into());
+        e.apply(Command::UpdateTrack { track: t.clone() }).unwrap();
+        v.algorithm = 40;
+        assert!(e.apply(Command::SetPatch { patch: Patch { id: "brass".into(), voice: v.clone() } }).is_err());
+        assert!(e.apply(Command::SetPatch { patch: Patch { id: "Bad Id".into(), voice: crate::dx7::Voice::init() } }).is_err());
+        e.apply(Command::DeletePatch { id: "brass".into() }).unwrap();
+        assert!(e.project.meta.tracks[0].patch.is_none());
+        e.apply(Command::Undo).unwrap();
+        assert_eq!(e.project.meta.tracks[0].patch.as_deref(), Some("brass"));
+        assert_eq!(e.project.patches["brass"].voice.name, "BRASS");
+        e.apply(Command::Undo).unwrap();
+        e.apply(Command::Undo).unwrap();
+        assert!(e.project.patches.is_empty());
+        t.patch = Some("nope".into());
+        assert!(e.apply(Command::UpdateTrack { track: t }).is_err());
     }
 
     #[test]
